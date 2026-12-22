@@ -206,6 +206,24 @@ const agentAvatar = document.getElementById("agentAvatar");
 const messages = document.getElementById("messages");
 const audio = document.getElementById("remoteAudio");
 
+const workflowPanel = document.createElement("div");
+
+workflowPanel.style.cssText =
+    "margin:12px auto;padding:14px;" +
+    "max-width:650px;background:#e6f3ee;" +
+    "border-radius:10px;text-align:center;" +
+    "font-weight:600;color:#155e48;";
+
+workflowPanel.textContent = "Workflow: Ready";
+
+document.getElementById("status")
+    .insertAdjacentElement("afterend", workflowPanel);
+
+function showWorkflow(stage) {
+    workflowPanel.textContent =
+        "Workflow: " + stage.replaceAll("_", " ");
+}
+
 function status(text) {
     document.getElementById("status").textContent = text;
 }
@@ -231,6 +249,95 @@ function transcriptMessage(session, event) {
     messages.scrollTop = messages.scrollHeight;
 }
 
+async function processWorkflowTools(session, event) {
+
+    if (call !== session) return;
+    if (event.response?.status !== "completed") return;
+
+    const items = event.response.output || [];
+
+    const functions = items.filter(item =>
+        item.type === "function_call" &&
+        item.call_id &&
+        !session.processedCalls.has(item.call_id)
+    );
+
+    if (!functions.length) return;
+
+    for (const item of functions) {
+
+        if (call !== session) return;
+
+        session.processedCalls.add(item.call_id);
+
+        let result;
+
+        try {
+
+            const response = await fetch("/workflow/tool", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Workflow-Session": session.workflowId
+                },
+                body: JSON.stringify({
+                    tool_name: item.name,
+                    arguments: item.arguments || "{}"
+                }),
+                signal: session.abort.signal
+            });
+
+            if (!response.ok) {
+                throw new Error("Workflow API failed");
+            }
+
+            result = await response.json();
+
+            if (call !== session) return;
+
+            if (result.success && result.stage) {
+                showWorkflow(result.stage);
+            }
+
+        } catch (error) {
+
+            if (call !== session) return;
+
+            result = {
+                success: false,
+                error: "Unable to update workflow."
+            };
+
+            showWorkflow("update failed");
+        }
+
+        if (
+            call !== session ||
+            session.dc.readyState !== "open"
+        ) return;
+
+        session.dc.send(JSON.stringify({
+            type: "conversation.item.create",
+            item: {
+                type: "function_call_output",
+                call_id: item.call_id,
+                output: JSON.stringify(result)
+            }
+        }));
+    }
+
+    if (
+        call === session &&
+        session.dc.readyState === "open" &&
+        !session.customerSpeaking &&
+        !session.activeResponseId
+    ) {
+        session.dc.send(JSON.stringify({
+            type: "response.create"
+        }));
+    }
+}
+
 function handleEvent(session, event) {
 
     if (call !== session) return;
@@ -238,16 +345,20 @@ function handleEvent(session, event) {
     switch (event.type) {
 
         case "input_audio_buffer.speech_started":
+            session.customerSpeaking = true;
             customerStatus.textContent = "Speaking";
             customerAvatar.classList.add("active");
             break;
 
         case "input_audio_buffer.speech_stopped":
+            session.customerSpeaking = false;
             customerStatus.textContent = "Microphone active";
             customerAvatar.classList.remove("active");
             break;
 
         case "response.created":
+            session.activeResponseId = event.response?.id;
+
             agentStatus.textContent = "Responding";
             break;
 
@@ -265,6 +376,22 @@ function handleEvent(session, event) {
         case "response.output_audio_transcript.delta":
         case "response.output_audio_transcript.done":
             transcriptMessage(session, event);
+            break;
+
+        case "response.done":
+            if (
+                session.activeResponseId ===
+                event.response?.id
+            ) {
+                session.activeResponseId = null;
+            }
+
+            processWorkflowTools(session, event).catch(() => {
+                if (call === session) {
+                    status("Workflow processing error");
+                }
+            });
+
             break;
 
         case "error":
@@ -307,7 +434,10 @@ async function startCall() {
 
     const session = {
         abort: new AbortController(),
-        transcripts: new Map()
+        transcripts: new Map(),
+        processedCalls: new Set(),
+        customerSpeaking: false,
+        activeResponseId: null
     };
 
     call = session;
@@ -315,6 +445,7 @@ async function startCall() {
     startButton.disabled = true;
     endButton.disabled = false;
     messages.textContent = "";
+    showWorkflow("initializing");
 
     status("Requesting microphone access...");
 
@@ -344,6 +475,28 @@ async function startCall() {
         }
 
         session.stream = stream;
+
+        const workflowResponse = await fetch(
+            "/workflow/sessions",
+            {
+                method: "POST",
+                signal: session.abort.signal
+            }
+        );
+
+        if (!workflowResponse.ok) {
+            throw new Error("Unable to initialize workflow");
+        }
+
+        const workflowData = await workflowResponse.json();
+
+        if (call !== session) return;
+
+        session.workflowId = workflowData.session_id;
+
+        showWorkflow(
+            workflowData.stage || "understand_intent"
+        );
         session.pc = new RTCPeerConnection();
 
         session.pc.ontrack = event => {

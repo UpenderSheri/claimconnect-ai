@@ -4,6 +4,7 @@ import httpx
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import Response
+from app.tools.workflow_tools import WORKFLOW_TOOL
 
 app = FastAPI(
     title="ClaimConnect AI",
@@ -28,6 +29,43 @@ Do not sound like you are reading a script.
 You are currently operating in a prototype environment.
 Do not claim that you have verified a policy or created
 a claim until the appropriate tools are connected.
+"""
+
+
+AGENT_INSTRUCTIONS += """
+
+BUSINESS WORKFLOW RULES:
+
+When the customer states their request, call
+update_claim_workflow with the customer's intent.
+
+Use new_claim for reporting an accident or new loss.
+Use claim_status for an existing claim inquiry.
+Use other for unrelated requests.
+
+When the customer explicitly confirms their safety,
+call update_claim_workflow with their safety status.
+
+Never assume that a customer is safe.
+
+Follow the next_action and message returned by the tool.
+
+If the workflow requires a safety assessment, ask
+whether anyone is injured or in immediate danger.
+
+If the workflow returns safety_escalation, prioritize
+emergency assistance and pause normal claim intake.
+
+If the workflow reaches identity_verification,
+explain that identity must be verified before continuing.
+Verification tools are not yet connected.
+Do not claim that verification is complete.
+
+If a tool fails, explain that you could not update the
+workflow and do not claim that the action succeeded.
+
+Do not repeatedly call tools for unchanged information.
+Do not invent claim numbers, policy details, or results.
 """
 
 @app.get("/")
@@ -71,6 +109,8 @@ async def create_session(request: Request):
         "type": "realtime",
         "model": MODEL,
         "instructions": AGENT_INSTRUCTIONS,
+        "tools": [WORKFLOW_TOOL],
+        "tool_choice": "auto",
         "audio": {
             "output": {
                 "voice": "marin"
@@ -123,3 +163,9 @@ async def voice_ui():
     return FileResponse(
         Path(__file__).parent / "static" / "index.html"
     )
+
+
+# LangGraph workflow API
+from app.api.workflow_api import router as workflow_router
+
+app.include_router(workflow_router)
