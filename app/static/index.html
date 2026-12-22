@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ClaimConnect AI</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    background: #eef2f7;
+    color: #172b42;
+}
+
+header {
+    background: #102842;
+    color: white;
+    padding: 24px 32px;
+}
+
+header h1 {
+    margin: 0 0 6px;
+    font-size: 26px;
+}
+
+header p {
+    margin: 0;
+    color: #b8cde0;
+}
+
+main {
+    max-width: 1000px;
+    margin: 36px auto;
+    padding: 0 20px;
+}
+
+.participants {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+}
+
+.card {
+    background: white;
+    border: 1px solid #dde5ee;
+    border-radius: 16px;
+    padding: 30px;
+    text-align: center;
+}
+
+.avatar {
+    width: 92px;
+    height: 92px;
+    margin: 0 auto 18px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: #e8eff8;
+    color: #244b77;
+    font-size: 36px;
+}
+
+.agent-avatar {
+    background: #dcefe8;
+    color: #127654;
+}
+
+.active {
+    outline: 4px solid #78d8ae;
+    outline-offset: 4px;
+}
+
+.caption {
+    color: #65758a;
+    font-size: 14px;
+}
+
+.controls {
+    text-align: center;
+    margin: 25px 0;
+}
+
+button {
+    border: 0;
+    border-radius: 9px;
+    padding: 15px 24px;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    margin: 5px;
+    color: white;
+}
+
+button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+#start { background: #15805d; }
+#end { background: #bf3548; }
+
+#status {
+    margin: 15px 0 5px;
+    font-weight: 600;
+}
+
+.transcript {
+    background: white;
+    border: 1px solid #dde5ee;
+    border-radius: 16px;
+    padding: 24px;
+}
+
+#messages {
+    height: 240px;
+    overflow-y: auto;
+    line-height: 1.6;
+}
+
+.message {
+    padding: 14px;
+    margin: 10px 0;
+    border-radius: 10px;
+    background: #edf5f1;
+    white-space: pre-wrap;
+}
+
+footer {
+    margin: 20px 0;
+    color: #65758a;
+    font-size: 13px;
+    text-align: center;
+}
+
+@media (max-width: 600px) {
+    .participants {
+        grid-template-columns: 1fr;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+    <h1>ClaimConnect AI</h1>
+    <p>Intelligent Insurance Claims Assistant</p>
+</header>
+
+<main>
+
+    <div class="participants">
+
+        <section class="card">
+            <div class="avatar" id="customerAvatar">You</div>
+            <h2>Customer</h2>
+            <p class="caption">Your microphone</p>
+            <p id="customerStatus">Not connected</p>
+        </section>
+
+        <section class="card">
+            <div class="avatar agent-avatar" id="agentAvatar">S</div>
+            <h2>Sarah</h2>
+            <p class="caption">AI Insurance Claims Assistant</p>
+            <p id="agentStatus">Waiting for call</p>
+        </section>
+
+    </div>
+
+    <section class="controls">
+        <button id="start">Start Conversation</button>
+        <button id="end" disabled>End Call</button>
+        <p id="status" role="status">Ready to connect</p>
+    </section>
+
+    <section class="transcript">
+        <h2>Live Agent Transcript</h2>
+        <div id="messages" aria-live="polite">
+            <p class="caption">
+                Sarah's responses will appear here.
+            </p>
+        </div>
+    </section>
+
+    <audio id="remoteAudio" autoplay></audio>
+
+    <footer>
+        OpenAI GPT Realtime 2.1 · WebRTC · Python · FastAPI
+    </footer>
+
+</main>
+
+<script>
+
+let call = null;
+
+const startButton = document.getElementById("start");
+const endButton = document.getElementById("end");
+const customerStatus = document.getElementById("customerStatus");
+const agentStatus = document.getElementById("agentStatus");
+const customerAvatar = document.getElementById("customerAvatar");
+const agentAvatar = document.getElementById("agentAvatar");
+const messages = document.getElementById("messages");
+const audio = document.getElementById("remoteAudio");
+
+function status(text) {
+    document.getElementById("status").textContent = text;
+}
+
+function transcriptMessage(session, event) {
+    const key = event.item_id + ":" + event.content_index;
+
+    let entry = session.transcripts.get(key);
+
+    if (!entry) {
+        entry = document.createElement("div");
+        entry.className = "message";
+        messages.appendChild(entry);
+        session.transcripts.set(key, entry);
+    }
+
+    if (event.type.endsWith(".delta")) {
+        entry.textContent += event.delta || "";
+    } else if (event.transcript !== undefined) {
+        entry.textContent = event.transcript;
+    }
+
+    messages.scrollTop = messages.scrollHeight;
+}
+
+function handleEvent(session, event) {
+
+    if (call !== session) return;
+
+    switch (event.type) {
+
+        case "input_audio_buffer.speech_started":
+            customerStatus.textContent = "Speaking";
+            customerAvatar.classList.add("active");
+            break;
+
+        case "input_audio_buffer.speech_stopped":
+            customerStatus.textContent = "Microphone active";
+            customerAvatar.classList.remove("active");
+            break;
+
+        case "response.created":
+            agentStatus.textContent = "Responding";
+            break;
+
+        case "output_audio_buffer.started":
+            agentStatus.textContent = "Speaking";
+            agentAvatar.classList.add("active");
+            break;
+
+        case "output_audio_buffer.stopped":
+        case "output_audio_buffer.cleared":
+            agentStatus.textContent = "Listening";
+            agentAvatar.classList.remove("active");
+            break;
+
+        case "response.output_audio_transcript.delta":
+        case "response.output_audio_transcript.done":
+            transcriptMessage(session, event);
+            break;
+
+        case "error":
+            status(event.error?.message || "Realtime error");
+            break;
+    }
+}
+
+function endCall(text = "Call ended") {
+
+    const session = call;
+    call = null;
+
+    if (session) {
+        clearTimeout(session.timer);
+        session.abort.abort();
+        session.dc?.close();
+        session.pc?.close();
+        session.stream?.getTracks().forEach(track => track.stop());
+    }
+
+    audio.pause();
+    audio.srcObject = null;
+
+    customerAvatar.classList.remove("active");
+    agentAvatar.classList.remove("active");
+
+    customerStatus.textContent = "Not connected";
+    agentStatus.textContent = "Waiting for call";
+
+    startButton.disabled = false;
+    endButton.disabled = true;
+
+    status(text);
+}
+
+async function startCall() {
+
+    if (call) return;
+
+    const session = {
+        abort: new AbortController(),
+        transcripts: new Map()
+    };
+
+    call = session;
+
+    startButton.disabled = true;
+    endButton.disabled = false;
+    messages.textContent = "";
+
+    status("Requesting microphone access...");
+
+    // Limit each development test call to five minutes.
+    session.timer = setTimeout(
+        () => {
+            if (call === session) {
+                endCall("Five-minute test limit reached");
+            }
+        },
+        300000
+    );
+
+    try {
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+            }
+        });
+
+        if (call !== session) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+        }
+
+        session.stream = stream;
+        session.pc = new RTCPeerConnection();
+
+        session.pc.ontrack = event => {
+
+            if (call !== session) return;
+
+            audio.srcObject =
+                event.streams[0] || new MediaStream([event.track]);
+
+            audio.play().catch(() => {
+                status("Audio playback blocked. Check browser settings.");
+            });
+        };
+
+        stream.getTracks().forEach(track => {
+            session.pc.addTrack(track, stream);
+        });
+
+        session.pc.onconnectionstatechange = () => {
+
+            if (call !== session) return;
+
+            if (session.pc.connectionState === "failed") {
+                endCall("Connection failed. Please try again.");
+            }
+        };
+
+        session.dc = session.pc.createDataChannel("oai-events");
+
+        session.dc.onopen = () => {
+
+            if (call !== session) return;
+
+            status("Live conversation connected");
+            customerStatus.textContent = "Microphone active";
+            agentStatus.textContent = "Listening";
+
+            session.dc.send(JSON.stringify({
+                type: "response.create",
+                response: {
+                    instructions:
+                        "Introduce yourself as Sarah, the ClaimConnect AI insurance claims assistant. Greet the caller naturally and ask how you can help."
+                }
+            }));
+        };
+
+        session.dc.onmessage = event => {
+            handleEvent(session, JSON.parse(event.data));
+        };
+
+        session.dc.onclose = () => {
+            if (call === session) {
+                endCall("Connection closed");
+            }
+        };
+
+        status("Connecting to OpenAI Realtime...");
+
+        const offer = await session.pc.createOffer();
+        await session.pc.setLocalDescription(offer);
+
+        const response = await fetch("/session", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/sdp"
+            },
+            body: offer.sdp,
+            signal: session.abort.signal
+        });
+
+        if (!response.ok) {
+            throw new Error(
+                "Session connection failed: " + response.status
+            );
+        }
+
+        const answer = await response.text();
+
+        if (call !== session) return;
+
+        await session.pc.setRemoteDescription({
+            type: "answer",
+            sdp: answer
+        });
+
+    } catch (error) {
+
+        if (call === session) {
+            endCall("Error: " + error.message);
+        }
+    }
+}
+
+startButton.addEventListener("click", startCall);
+endButton.addEventListener("click", () => endCall());
+
+window.addEventListener("pagehide", () => endCall());
+
+</script>
+
+</body>
+</html>
