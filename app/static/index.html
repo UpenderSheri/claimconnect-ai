@@ -128,6 +128,107 @@ button:disabled {
     white-space: pre-wrap;
 }
 
+.steps {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    list-style: none;
+    margin: 14px 0 0;
+    padding: 0;
+    font-size: 14px;
+}
+
+.steps li {
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: #dde5ee;
+    color: #4a5a6d;
+}
+
+.steps li.done { background: #d3ebe1; color: #155e48; }
+.steps li.current { background: #15805d; color: white; font-weight: 600; }
+
+#claimPanel {
+    background: white;
+    border: 1px solid #dde5ee;
+    border-radius: 16px;
+    padding: 24px;
+    margin-bottom: 20px;
+}
+
+#claimPanel h2 { margin-top: 0; }
+
+#claimNumber {
+    font-size: 24px;
+    font-weight: 700;
+    color: #155e48;
+}
+
+#claimDetails {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 8px 20px;
+    margin: 0;
+}
+
+#claimDetails dt { color: #65758a; }
+#claimDetails dd { margin: 0; overflow-wrap: anywhere; }
+
+#analytics {
+    background: white;
+    border: 1px solid #dde5ee;
+    border-radius: 16px;
+    margin-top: 20px;
+    padding: 16px 24px;
+}
+
+#analytics summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#metricHeadline {
+    color: #65758a;
+    font-weight: 400;
+    margin-left: 8px;
+}
+
+.metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+    margin: 16px 0;
+}
+
+.metrics div {
+    border: 1px solid #dde5ee;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+.metrics dt { color: #65758a; font-size: 13px; }
+
+.metrics dd {
+    margin: 4px 0 0;
+    font-size: 24px;
+    font-weight: 600;
+}
+
+.metrics dd.metric-note {
+    min-height: 1.4em;
+    font-size: 13px;
+    font-weight: 400;
+    color: #65758a;
+}
+
+#metricFootnote {
+    margin: 0;
+    color: #65758a;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
 footer {
     margin: 20px 0;
     color: #65758a;
@@ -174,6 +275,13 @@ footer {
         <button id="start">Start Conversation</button>
         <button id="end" disabled>End Call</button>
         <p id="status" role="status">Ready to connect</p>
+        <ol class="steps" id="steps" aria-label="Claim progress"></ol>
+    </section>
+
+    <section id="claimPanel" aria-live="polite" hidden>
+        <h2 id="claimTitle">Claim summary</h2>
+        <p id="claimNumber" hidden></p>
+        <dl id="claimDetails"></dl>
     </section>
 
     <section class="transcript">
@@ -184,6 +292,14 @@ footer {
             </p>
         </div>
     </section>
+
+    <details id="analytics">
+        <summary>Technical analytics
+            <span id="metricHeadline">No call yet</span>
+        </summary>
+        <dl class="metrics" id="metrics"></dl>
+        <p id="metricFootnote"></p>
+    </details>
 
     <audio id="remoteAudio" autoplay></audio>
 
@@ -222,6 +338,516 @@ document.getElementById("status")
 function showWorkflow(stage) {
     workflowPanel.textContent =
         "Workflow: " + stage.replaceAll("_", " ");
+}
+
+const CLAIM_STEPS = [
+    ["safety_check", "Safety"],
+    ["identity_verification", "Identity"],
+    ["vehicle_selection", "Vehicle"],
+    ["accident_details", "Details"],
+    ["claim_review", "Review"],
+    ["claim_created", "Recorded"]
+];
+
+function showSteps(stage) {
+
+    const list = document.getElementById("steps");
+    const current = CLAIM_STEPS.findIndex(step => step[0] === stage);
+
+    list.textContent = "";
+    if (current < 0) return;
+
+    CLAIM_STEPS.forEach(([, label], index) => {
+        const item = document.createElement("li");
+        item.textContent = label;
+
+        if (index < current || stage === "claim_created") {
+            item.className = "done";
+        } else if (index === current) {
+            item.className = "current";
+            item.setAttribute("aria-current", "step");
+        }
+
+        list.appendChild(item);
+    });
+}
+
+function clearClaim() {
+    document.getElementById("claimPanel").hidden = true;
+    document.getElementById("claimNumber").hidden = true;
+    document.getElementById("claimDetails").textContent = "";
+}
+
+function readable(value) {
+    if (value === true) return "Yes";
+    if (value === false) return "No";
+    return String(value).replaceAll("_", " ");
+}
+
+function showClaim(title, number, details) {
+
+    const numberElement = document.getElementById("claimNumber");
+    const list = document.getElementById("claimDetails");
+
+    document.getElementById("claimTitle").textContent = title;
+    numberElement.textContent = number || "";
+    numberElement.hidden = !number;
+    list.textContent = "";
+
+    // Values come from the caller, so only ever set them as text.
+    for (const [name, value] of Object.entries(details)) {
+        const term = document.createElement("dt");
+        const description = document.createElement("dd");
+        term.textContent = readable(name);
+        description.textContent =
+            name === "location" || name === "description"
+                ? value
+                : readable(value);
+        list.append(term, description);
+    }
+
+    document.getElementById("claimPanel").hidden = false;
+}
+
+function showToolResult(session, name, result) {
+
+    const duplicate = result.claim_outcome === "existing_duplicate_claim";
+
+    if (result.stage) {
+        showWorkflow(duplicate ? "existing claim found" : result.stage);
+        showSteps(result.stage);
+    }
+
+    if (!result.success) return;
+
+    if (name === "get_claim_summary" && result.summary) {
+        showClaim("Please confirm these details", null, result.summary);
+    } else if (result.claim) {
+        const { claim_number, ...details } = result.claim;
+        session.claimRecorded = true;
+        showClaim(
+            duplicate
+                ? "Existing claim found. No new claim was created."
+                : "New claim created",
+            claim_number,
+            details
+        );
+    } else if (name === "get_claim_status" && result.claims?.length === 1) {
+        const { claim_number, status_statement, ...details } =
+            result.claims[0];
+        showClaim("Existing claim status", claim_number, details);
+    } else if (name === "get_claim_status" && result.claims) {
+        showClaim("Existing claims", null, Object.fromEntries(
+            result.claims.map(claim => [
+                claim.claim_number, claim.claim_status
+            ])
+        ));
+    } else if (
+        name === "record_accident_details" ||
+        name === "select_insured_vehicle"
+    ) {
+        // The summary on screen is no longer the one to confirm.
+        clearClaim();
+    }
+}
+
+// Diagnostics for the browser console. Pass only event names, codes and
+// true/false values: never tokens, transcripts, arguments or tool results.
+function trace(step, facts = {}) {
+    console.info("[claim-confirmation]", step, JSON.stringify(facts));
+}
+
+// OpenAI bills assistant audio at one token per 50 ms, which gives the
+// length of a response. The caller may start answering during the last
+// moment of the question, so allow a short overlap.
+const AUDIO_TOKEN_MS = 50;
+const ANSWER_OVERLAP_MS = 1000;
+
+// Read-back check. An answer counts only if the customer spoke after
+// hearing Sarah ask the confirmation question about the current summary.
+// "Heard" is measured from playing time as well as the "stopped" event,
+// because that event can arrive after the customer has started answering.
+//
+// This does not prove consent: the model still has to report an explicit
+// yes, and the server still checks the confirmation token.
+function createReadback() {
+
+    let signature = null;      // the summary being confirmed
+    let speechCount = 0;
+    let responses = new Map(); // responses created after the summary
+    let playing = null;
+    let asked = false;         // a question is waiting for an answer
+    let speechAtQuestion = 0;
+    let heard = false;         // a question was heard to the end
+    let replied = false;       // the customer spoke after hearing it
+
+    function reset() {
+        responses = new Map();
+        playing = null;
+        asked = heard = replied = false;
+    }
+
+    function acceptReply(speech) {
+        replied = true;
+        // Responses created since that speech are based on the answer.
+        for (const response of responses.values()) {
+            if (response.speechCount >= speech) response.ready = true;
+        }
+    }
+
+    function playedToEnd(response) {
+        return response.asks && response.durationMs !== null &&
+            performance.now() - response.startedAt >=
+                response.durationMs - ANSWER_OVERLAP_MS;
+    }
+
+    return {
+        summaryDelivered(newSignature) {
+            // The same summary again does not cancel an answer to it.
+            if (newSignature === signature) return;
+            signature = newSignature;
+            reset();
+        },
+        // The answer was not a yes, or the server refused it.
+        answerRejected() {
+            signature = "";
+            reset();
+        },
+        responseCreated(id) {
+            if (signature === null) return;
+            responses.set(id, {
+                speechCount, ready: replied, asks: false,
+                durationMs: null, startedAt: null, spokeDuring: null
+            });
+        },
+        // Arrives when generation ends, normally before playback ends.
+        responseCompleted(id, transcript, audioTokens) {
+            const response = responses.get(id);
+            if (!response) return;
+            response.asks = /\?|\byes or no\b/i.test(transcript);
+            if (audioTokens > 0) {
+                response.durationMs = audioTokens * AUDIO_TOKEN_MS;
+            }
+            if (response.asks) {
+                // Each new question needs its own answer.
+                asked = true;
+                replied = false;
+                speechAtQuestion = response.speechCount;
+            }
+        },
+        audioStarted(id) {
+            const response = responses.get(id);
+            playing = response || null;
+            if (response) response.startedAt = performance.now();
+        },
+        audioFinished(id) {
+            const response = responses.get(id);
+            if (playing === response) playing = null;
+            if (!response?.asks) return;
+            heard = true;
+            // Speech that did not cut the audio off was an answer.
+            if (response.spokeDuring !== null) {
+                acceptReply(response.spokeDuring);
+            }
+        },
+        audioInterrupted(id) {
+            const response = responses.get(id);
+            if (!response) return;
+            if (playing === response) playing = null;
+            response.spokeDuring = null;
+        },
+        customerSpoke() {
+            speechCount += 1;
+            if (playing) {
+                if (playedToEnd(playing)) heard = true;
+                else playing.spokeDuring = speechCount;
+            }
+            if (heard) acceptReply(speechCount);
+        },
+        allows(id) {
+            return Boolean(responses.get(id)?.ready);
+        },
+        // True while Sarah should stay quiet and let the customer answer.
+        awaitingAnswer() {
+            return asked && !replied && speechCount === speechAtQuestion;
+        },
+        facts() {
+            return { asked, heard, replied };
+        }
+    };
+}
+
+function submitHold(session, responseId, answer) {
+
+    if (session.claimRecorded) return null;
+
+    if (!session.confirmationToken) {
+        return "No claim was created. Call get_claim_summary, read it " +
+            "aloud and ask for a clear yes or no.";
+    }
+
+    // "no" cannot create a claim, so it never has to wait.
+    if (answer === "no" || session.readback.allows(responseId)) return null;
+
+    return session.readback.awaitingAnswer()
+        ? "No claim was created yet, because the customer has not had " +
+          "time to answer. Say nothing more. After they answer, call " +
+          "submit_claim again."
+        : "No claim was created yet, because the customer did not hear " +
+          "the whole question. This is not a system fault. Do not get a " +
+          "new summary. Finish any part of the summary they missed, ask " +
+          "\"Should I submit this claim, yes or no?\" and wait.";
+}
+
+function parseArguments(item) {
+    try {
+        const value = JSON.parse(item.arguments || "{}");
+        return value && typeof value === "object" ? value : {};
+    } catch {
+        return {};
+    }
+}
+
+function spokenText(response) {
+    return (response.output || [])
+        .flatMap(item => item.content || [])
+        .map(part => part.transcript || part.text || "")
+        .join(" ");
+}
+
+// ---------------------------------------------------------------
+// Technical analytics. The page only reports events and displays the
+// totals that the server returns. It never reports transcripts, tool
+// arguments, tool results or customer details, and never affects the call.
+// ---------------------------------------------------------------
+
+let shownMetrics = null;
+
+// Copies token counts only, so nothing else in the event can be sent.
+function usageCounts(usage) {
+
+    if (!usage) return null;
+
+    const counts = source => Object.fromEntries(
+        Object.entries(source || {}).filter(([name, value]) =>
+            name.endsWith("_tokens") && Number.isInteger(value)
+        )
+    );
+    const input = usage.input_token_details;
+
+    return {
+        ...counts(usage),
+        input_token_details: {
+            ...counts(input),
+            cached_tokens_details: counts(input?.cached_tokens_details)
+        },
+        output_token_details: counts(usage.output_token_details)
+    };
+}
+
+function createMetrics(workflowId) {
+
+    const queue = [];
+    const startedAt = performance.now();
+    let sending = false;
+
+    const metrics = {
+        snapshot: null,
+        problem: false,
+        eventsLost: false,
+        finalSeconds: null,
+        seconds() {
+            return metrics.finalSeconds ??
+                (performance.now() - startedAt) / 1000;
+        },
+        responseStarted(id) {
+            if (id) report({ type: "response_started", response_id: id });
+        },
+        responseFinished(response) {
+            if (!response?.id) return;
+            report({
+                type: "response_finished",
+                response_id: response.id,
+                status: response.status,
+                usage: usageCounts(response.usage)
+            });
+        },
+        toolStarted(id) {
+            report({ type: "tool_started", call_id: id });
+        },
+        toolFinished(id, result) {
+            report({
+                type: "tool_finished",
+                call_id: id,
+                success: result.success === true,
+                claim_created: [
+                    "new_claim_created",
+                    "already_created_this_session"
+                ].includes(result.claim_outcome)
+            });
+        },
+        end() {
+            clearInterval(timer);
+            metrics.finalSeconds = metrics.seconds();
+            report({ type: "ended" });
+            showMetrics(metrics);
+        }
+    };
+
+    function report(event) {
+        queue.push(event);
+        send().catch(() => { metrics.problem = true; });
+    }
+
+    // One request at a time keeps events in order. Unsent events stay
+    // queued, and the server ignores repeats, so resending is safe.
+    async function send() {
+        if (sending) return;
+        sending = true;
+        try {
+            while (queue.length) {
+                const batch = queue.slice(0, 50);
+                const response = await fetch("/metrics/events", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Workflow-Session": workflowId
+                    },
+                    body: JSON.stringify({ events: batch }),
+                    keepalive: true
+                });
+                if (response.status === 422) {
+                    // A malformed event must not block the later ones.
+                    queue.splice(0, batch.length);
+                    metrics.eventsLost = true;
+                    continue;
+                }
+                if (!response.ok) throw new Error("Metrics unavailable");
+                metrics.snapshot = await response.json();
+                metrics.problem = false;
+                queue.splice(0, batch.length);
+                showMetrics(metrics);
+            }
+        } catch {
+            metrics.problem = true;
+            showMetrics(metrics);
+        } finally {
+            sending = false;
+        }
+    }
+
+    const timer = setInterval(() => showMetrics(metrics), 1000);
+    shownMetrics = metrics;
+    report({ type: "started" });
+    showMetrics(metrics);
+    return metrics;
+}
+
+function countText(value) {
+    return value === null || value === undefined
+        ? "—"
+        : value.toLocaleString("en-US");
+}
+
+function splitText(text, audio) {
+    return countText(text) + " text · " + countText(audio) + " audio";
+}
+
+function durationText(seconds) {
+    const whole = Math.floor(seconds);
+    return Math.floor(whole / 60) + ":" +
+        String(whole % 60).padStart(2, "0");
+}
+
+function showMetrics(metrics) {
+
+    // A finished call may still report after a new one has started.
+    if (metrics !== shownMetrics) return;
+
+    const data = metrics?.snapshot;
+    const responses = data?.responses;
+    const tokens = data?.tokens || {};
+    const calls = data?.function_calls;
+    const cost = data?.cost;
+    const duration = metrics ? durationText(metrics.seconds()) : "—";
+    const amount = cost?.status === "estimated"
+        ? "$" + Number(cost.amount).toFixed(4)
+        : null;
+
+    const extra = (count, label) => count ? count + " " + label : null;
+    const join = parts => parts.filter(Boolean).join(" · ");
+    const cachedShare = tokens.input && tokens.cached !== null
+        ? Math.round(100 * tokens.cached / tokens.input) + "% of input"
+        : null;
+
+    const tiles = [
+        ["LLM responses", countText(responses?.completed), responses && join([
+            "completed",
+            extra(responses.interrupted, "interrupted"),
+            extra(responses.other, "failed or cut short"),
+            extra(responses.unfinished, "in progress")
+        ])],
+        ["Python function calls", countText(calls?.total), calls && join([
+            calls.succeeded + " succeeded",
+            calls.failed + " failed",
+            extra(calls.unfinished, "unfinished")
+        ])],
+        ["Call duration", duration, "minutes:seconds"],
+        ["New claim created",
+            data ? (data.claim_created ? "Yes" : "No") : "—", ""],
+        ["Input tokens", countText(tokens.input),
+            splitText(tokens.input_text, tokens.input_audio)],
+        ["Cached input tokens", countText(tokens.cached), join([
+            splitText(tokens.cached_text, tokens.cached_audio), cachedShare
+        ])],
+        ["Output tokens", countText(tokens.output),
+            splitText(tokens.output_text, tokens.output_audio)],
+        ["Total tokens", countText(tokens.total), "input + output"],
+        ["Estimated OpenAI cost", amount || "Not available",
+            amount ? "estimate, not a bill" : cost?.reason || ""]
+    ];
+
+    const list = document.getElementById("metrics");
+    list.textContent = "";
+
+    for (const [label, value, note] of tiles) {
+        const tile = document.createElement("div");
+        const term = document.createElement("dt");
+        const main = document.createElement("dd");
+        const small = document.createElement("dd");
+        term.textContent = label;
+        main.textContent = value;
+        small.textContent = note || "";
+        small.className = "metric-note";
+        tile.append(term, main, small);
+        list.appendChild(tile);
+    }
+
+    document.getElementById("metricHeadline").textContent = data
+        ? join([
+            countText(responses.completed) + " responses",
+            countText(calls.total) + " function calls",
+            countText(tokens.total) + " tokens",
+            duration,
+            amount ? "est. " + amount : "cost not available"
+        ])
+        : metrics ? "Waiting for data" : "No call yet";
+
+    document.getElementById("metricFootnote").textContent = [
+        metrics?.problem || metrics?.eventsLost
+            ? "Some events could not be saved, so totals may be incomplete."
+            : null,
+        responses?.incomplete_usage
+            ? "OpenAI reported incomplete usage for " +
+              responses.incomplete_usage + " response(s), so token totals " +
+              "may be low."
+            : null,
+        "Token counts come from OpenAI events reported by this browser. " +
+            "Cached tokens are included in input tokens.",
+        "Cost is an estimate at OpenAI list prices" +
+            (amount ? " checked " + cost.prices_verified_on : "") +
+            ", not an OpenAI bill."
+    ].filter(Boolean).join(" ");
 }
 
 function status(text) {
@@ -264,6 +890,8 @@ async function processWorkflowTools(session, event) {
 
     if (!functions.length) return;
 
+    let waitForCustomer = false;
+
     for (const item of functions) {
 
         if (call !== session) return;
@@ -271,32 +899,87 @@ async function processWorkflowTools(session, event) {
         session.processedCalls.add(item.call_id);
 
         let result;
+        let calledServer = false;
 
         try {
 
-            const response = await fetch("/workflow/tool", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "X-Workflow-Session": session.workflowId
-                },
-                body: JSON.stringify({
-                    tool_name: item.name,
-                    arguments: item.arguments || "{}"
-                }),
-                signal: session.abort.signal
-            });
+            let toolArguments = item.arguments || "{}";
+            let hold = null;
 
-            if (!response.ok) {
-                throw new Error("Workflow API failed");
+            if (item.name === "submit_claim") {
+                const values = parseArguments(item);
+                hold = submitHold(
+                    session,
+                    event.response.id,
+                    values.customer_response
+                );
+                // The page holds the token, so the model cannot misquote
+                // it or use one from an earlier summary.
+                toolArguments = JSON.stringify({
+                    ...values,
+                    confirmation_token: session.confirmationToken || "none"
+                });
+                trace("submit", {
+                    held: Boolean(hold), ...session.readback.facts()
+                });
             }
 
-            result = await response.json();
+            if (hold) {
+                result = {
+                    success: false,
+                    code: "confirmation_not_heard",
+                    error: hold
+                };
+                if (session.readback.awaitingAnswer()) waitForCustomer = true;
+            } else {
+                session.metrics?.toolStarted(item.call_id);
+                calledServer = true;
 
-            if (call !== session) return;
+                const response = await fetch("/workflow/tool", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Workflow-Session": session.workflowId
+                    },
+                    body: JSON.stringify({
+                        tool_name: item.name,
+                        arguments: toolArguments
+                    }),
+                    signal: session.abort.signal
+                });
 
-            if (result.success && result.stage) {
-                showWorkflow(result.stage);
+                if (response.status === 400) {
+                    // The server's message says what to correct.
+                    const detail = (await response.json()).detail;
+                    result = {
+                        success: false,
+                        error: typeof detail === "string"
+                            ? detail
+                            : "Invalid request."
+                    };
+                } else if (!response.ok) {
+                    throw new Error("Workflow API failed");
+                } else {
+                    result = await response.json();
+                }
+
+                session.metrics?.toolFinished(item.call_id, result);
+
+                if (call !== session) return;
+
+                showToolResult(session, item.name, result);
+
+                if (item.name === "submit_claim") {
+                    trace("result", {
+                        success: result.success, code: result.code
+                    });
+                    if (
+                        !result.success &&
+                        result.code !== "temporary_error"
+                    ) {
+                        session.readback.answerRejected();
+                    }
+                }
             }
 
         } catch (error) {
@@ -308,6 +991,10 @@ async function processWorkflowTools(session, event) {
                 error: "Unable to update workflow."
             };
 
+            if (calledServer) {
+                session.metrics?.toolFinished(item.call_id, result);
+            }
+
             showWorkflow("update failed");
         }
 
@@ -315,6 +1002,14 @@ async function processWorkflowTools(session, event) {
             call !== session ||
             session.dc.readyState !== "open"
         ) return;
+
+        if (result.confirmation_token) {
+            const { confirmation_token, ...visible } = result;
+            session.confirmationToken = confirmation_token;
+            session.readback.summaryDelivered(JSON.stringify(visible));
+            trace("summary", session.readback.facts());
+            result = visible;
+        }
 
         session.dc.send(JSON.stringify({
             type: "conversation.item.create",
@@ -327,6 +1022,7 @@ async function processWorkflowTools(session, event) {
     }
 
     if (
+        !waitForCustomer &&
         call === session &&
         session.dc.readyState === "open" &&
         !session.customerSpeaking &&
@@ -346,6 +1042,8 @@ function handleEvent(session, event) {
 
         case "input_audio_buffer.speech_started":
             session.customerSpeaking = true;
+            session.readback.customerSpoke();
+            trace("customer spoke", session.readback.facts());
             customerStatus.textContent = "Speaking";
             customerAvatar.classList.add("active");
             break;
@@ -358,17 +1056,26 @@ function handleEvent(session, event) {
 
         case "response.created":
             session.activeResponseId = event.response?.id;
+            session.readback.responseCreated(event.response?.id);
+            session.metrics?.responseStarted(event.response?.id);
 
             agentStatus.textContent = "Responding";
             break;
 
         case "output_audio_buffer.started":
+            session.readback.audioStarted(event.response_id);
             agentStatus.textContent = "Speaking";
             agentAvatar.classList.add("active");
             break;
 
         case "output_audio_buffer.stopped":
         case "output_audio_buffer.cleared":
+            if (event.type === "output_audio_buffer.stopped") {
+                session.readback.audioFinished(event.response_id);
+            } else {
+                session.readback.audioInterrupted(event.response_id);
+            }
+            trace(event.type, session.readback.facts());
             agentStatus.textContent = "Listening";
             agentAvatar.classList.remove("active");
             break;
@@ -379,11 +1086,21 @@ function handleEvent(session, event) {
             break;
 
         case "response.done":
+            session.metrics?.responseFinished(event.response);
+
             if (
                 session.activeResponseId ===
                 event.response?.id
             ) {
                 session.activeResponseId = null;
+            }
+
+            if (event.response?.status === "completed") {
+                session.readback.responseCompleted(
+                    event.response.id,
+                    spokenText(event.response),
+                    event.response.usage?.output_token_details?.audio_tokens
+                );
             }
 
             processWorkflowTools(session, event).catch(() => {
@@ -407,6 +1124,7 @@ function endCall(text = "Call ended") {
 
     if (session) {
         clearTimeout(session.timer);
+        session.metrics?.end();
         session.abort.abort();
         session.dc?.close();
         session.pc?.close();
@@ -437,7 +1155,11 @@ async function startCall() {
         transcripts: new Map(),
         processedCalls: new Set(),
         customerSpeaking: false,
-        activeResponseId: null
+        activeResponseId: null,
+        readback: createReadback(),
+        claimRecorded: false,
+        confirmationToken: null,
+        metrics: null
     };
 
     call = session;
@@ -446,17 +1168,21 @@ async function startCall() {
     endButton.disabled = false;
     messages.textContent = "";
     showWorkflow("initializing");
+    showSteps("");
+    clearClaim();
+    shownMetrics = null;
+    showMetrics(null);
 
     status("Requesting microphone access...");
 
-    // Limit each development test call to five minutes.
+    // Limit each development test call to ten minutes.
     session.timer = setTimeout(
         () => {
             if (call === session) {
-                endCall("Five-minute test limit reached");
+                endCall("Ten-minute test limit reached");
             }
         },
-        300000
+        600000
     );
 
     try {
@@ -530,6 +1256,7 @@ async function startCall() {
 
             if (call !== session) return;
 
+            session.metrics = createMetrics(session.workflowId);
             status("Live conversation connected");
             customerStatus.textContent = "Microphone active";
             agentStatus.textContent = "Listening";
@@ -590,6 +1317,7 @@ async function startCall() {
     }
 }
 
+showMetrics(null);
 startButton.addEventListener("click", startCall);
 endButton.addEventListener("click", () => endCall());
 

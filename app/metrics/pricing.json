@@ -1,0 +1,14 @@
+{
+  "models": {
+    "gpt-realtime-2.1": {
+      "currency": "USD",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "verified_on": "2026-12-23",
+      "per_million_tokens": {
+        "input": {"text": "4.00", "audio": "32.00", "image": "5.00"},
+        "cached_input": {"text": "0.40", "audio": "0.40", "image": "0.50"},
+        "output": {"text": "24.00", "audio": "64.00"}
+      }
+    }
+  }
+}

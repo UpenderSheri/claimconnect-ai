@@ -33,6 +33,36 @@ session_workflow = build_claim_workflow(
 
 lock = RLock()
 
+# The only state fields that API callers may see.
+PUBLIC_FIELDS = (
+    "intent",
+    "safety_status",
+    "stage",
+    "next_action",
+    "message"
+)
+
+# Facts established by server-side checks, never by tool arguments.
+VERIFIED_FACTS = {
+    "safety_recheck",
+    "identity_status",
+    "failed_attempts",
+    "customer_id",
+    "policy_id",
+    "authorized",
+    "vehicle_id",
+    "accident",
+    "claim_number"
+}
+
+
+def public_view(state):
+    return {
+        field: state[field]
+        for field in PUBLIC_FIELDS
+        if field in state
+    }
+
 
 def session_config(session_id):
     return {
@@ -56,7 +86,7 @@ def create_session():
 
         return {
             "session_id": session_id,
-            **state
+            **public_view(state)
         }
 
 
@@ -100,7 +130,28 @@ def update_session(session_id, updates):
                 "safety_status": "unsafe"
             }
 
+        if updates.get("safety_status") == "safe":
+            updates = {**updates, "safety_recheck": False}
+
         return session_workflow.invoke(
             updates,
+            config=session_config(session_id)
+        )
+
+
+def apply_verified_facts(session_id, facts):
+    """Store facts that server code has checked, then re-run the graph.
+
+    Tool arguments must never be passed here directly.
+    """
+    with lock:
+        get_session(session_id)
+
+        unknown = set(facts) - VERIFIED_FACTS
+        if unknown:
+            raise ValueError(f"Invalid facts: {sorted(unknown)}")
+
+        return session_workflow.invoke(
+            facts,
             config=session_config(session_id)
         )
