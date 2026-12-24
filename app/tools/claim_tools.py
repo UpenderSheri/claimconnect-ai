@@ -153,7 +153,10 @@ CLAIM_TOOL_SCHEMAS = [
         "Never guess or fill in a missing detail.",
         {
             "policy_number": _string("Policy number, for example CC-123456."),
-            "date_of_birth": _string("Date of birth as YYYY-MM-DD."),
+            "date_of_birth": _string(
+                "Date of birth normalized to YYYY-MM-DD (convert natural "
+                "spoken dates like 'April 12, 1985' before calling)."
+            ),
             "zip_code": _string("Five-digit ZIP code."),
         },
         ["policy_number", "date_of_birth", "zip_code"],
@@ -170,7 +173,10 @@ CLAIM_TOOL_SCHEMAS = [
         "Save or correct accident details the customer has stated. Send only "
         "details they gave. Any change requires a new claim summary.",
         {
-            "incident_date": _string("Accident date as YYYY-MM-DD."),
+            "incident_date": _string(
+                "Accident date normalized to YYYY-MM-DD (convert natural "
+                "spoken dates like 'yesterday' or 'December 23' before calling)."
+            ),
             "incident_time": _string(
                 "Local 24-hour time as HH:MM, or unknown if the customer "
                 "does not know."

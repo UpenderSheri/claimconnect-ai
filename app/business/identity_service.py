@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from app.business import clock
 from app.business.database import audit, transaction
@@ -28,6 +28,41 @@ class Verification:
     authorized: bool = False
 
 
+_MONTH_FORMATS = (
+    "%B %d %Y",  # April 12 1985
+    "%b %d %Y",  # Apr 12 1985
+    "%d %B %Y",  # 12 April 1985
+    "%d %b %Y",  # 12 Apr 1985
+    "%Y %B %d",  # 1985 April 12
+    "%Y %b %d",  # 1985 Apr 12
+)
+
+
+def _parse_date_of_birth(raw: str) -> date | None:
+    """Parse ISO YYYY-MM-DD or unambiguous named-month dates.
+
+    Ambiguous numeric dates like 04/12/1985 remain rejected on purpose.
+    """
+    text = raw.strip()
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+
+    # Normalize punctuation and English ordinal suffixes ("April 12th, 1985").
+    cleaned = re.sub(r"[,.\-]+", " ", text)
+    cleaned = re.sub(r"\b([0-9]{1,2})(?:st|nd|rd|th)\b", r"\1", cleaned, flags=re.I)
+    cleaned = " ".join(cleaned.split())
+
+    for fmt in _MONTH_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 def normalize_identity(
     policy_number: str, date_of_birth: str, zip_code: str
 ) -> Identity | None:
@@ -40,11 +75,8 @@ def normalize_identity(
         return None
     if not re.fullmatch(r"[0-9]{5}([0-9]{4})?", zip_digits):
         return None
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_of_birth.strip()):
-        return None
-    try:
-        born = date.fromisoformat(date_of_birth.strip())
-    except ValueError:
+    born = _parse_date_of_birth(date_of_birth)
+    if born is None:
         return None
 
     return Identity(f"CC-{number}", born.isoformat(), zip_digits[:5])
