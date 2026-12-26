@@ -15,6 +15,7 @@ def test_persona_instructions_enforce_natural_delivery():
     assert "Never sound like a form-reading bot" in text
     assert "internal guidance, not a script to read verbatim" in text
     assert 'Never ask the customer for a specific date format like "year month day"' in text
+    assert "Call every tool silently with ZERO spoken preamble beforehand." in text
     assert "anything else you can help with today" in text
 
 

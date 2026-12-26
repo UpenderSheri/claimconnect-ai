@@ -214,6 +214,11 @@ button:disabled {
     background: #e6f3ee;
 }
 
+.photo-dropzone.locked {
+    opacity: 0.72;
+    background: #f3f6fa;
+}
+
 .photo-dropzone p {
     margin: 6px 0 0;
     font-size: 13px;
@@ -399,17 +404,17 @@ footer {
         <dl id="claimDetails"></dl>
     </section>
 
-    <section id="photoPanel" aria-live="polite" hidden>
+    <section id="photoPanel" aria-live="polite">
         <div class="photo-header">
             <h2>Damage Photos (Optional)</h2>
             <span id="photoCount">0 / 5 uploaded</span>
         </div>
-        <div class="photo-dropzone" id="photoDropzone">
+        <div class="photo-dropzone locked" id="photoDropzone">
             <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" hidden>
             <button type="button" id="photoButton" disabled>Upload Damage Photo</button>
             <p>JPEG, PNG, or WebP up to 5 MB. Sarah inspects visible damage live — no repair cost or fault estimates.</p>
         </div>
-        <p id="photoStatus" role="status"></p>
+        <p id="photoStatus" role="status">Unlocks automatically after identity verification.</p>
         <div class="photo-list" id="photoList"></div>
     </section>
 
@@ -567,11 +572,12 @@ function setPhotoStatus(text, isError = false) {
 }
 
 function resetPhotoPanel() {
-    photoPanel.hidden = true;
+    photoPanel.hidden = false;
+    photoDropzone.classList.add("locked");
     photoButton.disabled = true;
     photoCount.textContent = "0 / " + MAX_PHOTOS + " uploaded";
     photoList.textContent = "";
-    setPhotoStatus("");
+    setPhotoStatus("Unlocks automatically after identity verification.");
 }
 
 function updatePhotoStage(session, stage) {
@@ -579,14 +585,25 @@ function updatePhotoStage(session, stage) {
     if (session) {
         session.photoUploadAllowed = allowed;
     }
+    photoPanel.hidden = false;
     if (allowed) {
-        photoPanel.hidden = false;
+        photoDropzone.classList.remove("locked");
         const used = session?.photoCount || 0;
         photoButton.disabled = Boolean(session?.photoUploading) || used >= MAX_PHOTOS;
+        if (used === 0 && !session?.photoUploading) {
+            setPhotoStatus("Verified — you can upload a damage photo anytime during this call.");
+        }
     } else {
+        photoDropzone.classList.add("locked");
         photoButton.disabled = true;
-        if (stage === "safety_escalation" || stage === "human_handoff") {
-            photoPanel.hidden = true;
+        if (stage === "safety_escalation") {
+            setPhotoStatus("Photo upload is paused during safety escalation.", true);
+        } else if (stage === "human_handoff") {
+            setPhotoStatus("Photo upload is unavailable for this call.");
+        } else if (stage === "claim_status") {
+            setPhotoStatus("Photo upload is only available during new claim intake.");
+        } else {
+            setPhotoStatus("Unlocks automatically after identity verification.");
         }
     }
 }
@@ -1619,6 +1636,7 @@ function endCall(text = "Call ended") {
     startButton.disabled = false;
     endButton.disabled = true;
     photoButton.disabled = true;
+    photoDropzone.classList.add("locked");
 
     status(text);
 }

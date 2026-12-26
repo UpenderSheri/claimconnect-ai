@@ -355,35 +355,43 @@ def test_instructions_include_photo_evidence_guardrails():
 def test_voice_page_unlocks_photo_panel_and_injects_context_over_datachannel():
     out = run_page("""
     call = make();
-    // Before verification: photo panel stays locked
+    // Before verification: photo panel is visible in locked/disabled state
     showToolResult(call, "update_claim_workflow", {
         success: true, stage: "identity_verification"
     });
     out.beforeVerifyAllowed = call.photoUploadAllowed;
+    out.beforeVerifyDisabled = elements.photoButton.disabled;
+    out.beforeVerifyStatus = elements.photoStatus.textContent;
 
-    // After verification (vehicle_selection): photo panel unlocks
+    // After verification (vehicle_selection): photo upload button unlocks
     showToolResult(call, "verify_customer_identity", {
         success: true, stage: "vehicle_selection"
     });
     out.afterVerifyAllowed = call.photoUploadAllowed;
-    out.panelHiddenAfterVerify = elements.photoPanel.hidden;
+    out.afterVerifyDisabled = elements.photoButton.disabled;
+    out.afterVerifyStatus = elements.photoStatus.textContent;
 
     // Live mid-call WebRTC injection sends user context + response.create
     injectPhotoContext(call, "[VERIFIED PHOTO UPLOAD #1] Rear bumper dent.");
     out.sentTypes = sent.map(m => m.type);
     out.injectedText = sent[0]?.item?.content?.[0]?.text || "";
 
-    // Safety escalation immediately re-hides and disables photo upload
+    // Safety escalation immediately re-locks and disables photo upload
     showToolResult(call, "update_claim_workflow", {
         success: true, stage: "safety_escalation"
     });
     out.afterSafetyAllowed = call.photoUploadAllowed;
-    out.panelHiddenAfterSafety = elements.photoPanel.hidden;
+    out.afterSafetyDisabled = elements.photoButton.disabled;
+    out.afterSafetyStatus = elements.photoStatus.textContent;
     """)
     assert out["beforeVerifyAllowed"] is False
+    assert out["beforeVerifyDisabled"] is True
+    assert "after identity verification" in out["beforeVerifyStatus"].lower()
     assert out["afterVerifyAllowed"] is True
-    assert out["panelHiddenAfterVerify"] is False
+    assert out["afterVerifyDisabled"] is False
+    assert "verified" in out["afterVerifyStatus"].lower()
     assert out["sentTypes"] == ["conversation.item.create", "response.create"]
     assert "Rear bumper dent" in out["injectedText"]
     assert out["afterSafetyAllowed"] is False
-    assert out["panelHiddenAfterSafety"] is True
+    assert out["afterSafetyDisabled"] is True
+    assert "safety escalation" in out["afterSafetyStatus"].lower()
