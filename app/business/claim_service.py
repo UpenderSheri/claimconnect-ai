@@ -271,6 +271,11 @@ def create_claim(request: ClaimRequest, token: str) -> Submission:
         )
         audit(connection, request.session_id, "submit", status)
         created = _session_claim(connection, request.session_id)
+        connection.execute(
+            "UPDATE claim_photos SET claim_id = ?"
+            " WHERE session_key = ? AND claim_id IS NULL",
+            (created["claim_id"], session_key(request.session_id)),
+        )
         return Submission("created", _claim_view(created))
 
 

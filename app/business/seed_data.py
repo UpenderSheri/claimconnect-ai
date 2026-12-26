@@ -59,6 +59,7 @@ TABLES_CHILD_FIRST = [
     "audit_events",
     "verification_attempts",
     "confirmation_tokens",
+    "claim_photos",
     "claims",
     "vehicles",
     "policy_customers",

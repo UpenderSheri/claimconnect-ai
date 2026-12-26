@@ -113,6 +113,27 @@ CREATE TABLE IF NOT EXISTS audit_events (
     outcome     TEXT NOT NULL,
     created_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS claim_photos (
+    photo_id               INTEGER PRIMARY KEY,
+    session_key            TEXT NOT NULL,
+    claim_id               INTEGER REFERENCES claims (claim_id),
+    policy_id              INTEGER NOT NULL REFERENCES policies,
+    content_type           TEXT NOT NULL,
+    file_size              INTEGER NOT NULL,
+    storage_path           TEXT NOT NULL,
+    analysis_status        TEXT NOT NULL CHECK (analysis_status IN (
+        'analyzed', 'not_vehicle', 'pending_review')),
+    severity_band          TEXT NOT NULL,
+    damaged_areas_json     TEXT NOT NULL,
+    observable_damage_json TEXT NOT NULL,
+    image_quality_note     TEXT NOT NULL,
+    spoken_summary         TEXT NOT NULL,
+    created_at             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS photos_by_session
+    ON claim_photos (session_key, created_at);
 """
 
 

@@ -175,6 +175,121 @@ button:disabled {
 #claimDetails dt { color: #65758a; }
 #claimDetails dd { margin: 0; overflow-wrap: anywhere; }
 
+#photoPanel {
+    background: white;
+    border: 1px solid #dde5ee;
+    border-radius: 16px;
+    padding: 20px 24px;
+    margin-bottom: 20px;
+}
+
+.photo-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.photo-header h2 { margin: 0; font-size: 18px; }
+
+#photoCount {
+    font-size: 13px;
+    color: #65758a;
+    font-weight: 600;
+}
+
+.photo-dropzone {
+    margin-top: 12px;
+    padding: 16px;
+    border: 2px dashed #c2d1e0;
+    border-radius: 12px;
+    background: #f8fafc;
+    text-align: center;
+    transition: border-color 0.2s, background 0.2s;
+}
+
+.photo-dropzone.dragover {
+    border-color: #15805d;
+    background: #e6f3ee;
+}
+
+.photo-dropzone p {
+    margin: 6px 0 0;
+    font-size: 13px;
+    color: #65758a;
+}
+
+#photoButton {
+    background: #15805d;
+    color: white;
+    border: none;
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+#photoButton:disabled {
+    background: #b6c4d4;
+    cursor: not-allowed;
+}
+
+#photoStatus {
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: #155e48;
+    min-height: 1.2em;
+}
+
+#photoStatus.error { color: #b42318; }
+
+.photo-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.photo-item {
+    border: 1px solid #dde5ee;
+    border-radius: 12px;
+    padding: 10px;
+    background: #fcfdff;
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+}
+
+.photo-thumb {
+    width: 64px;
+    height: 64px;
+    object-fit: cover;
+    border-radius: 8px;
+    border: 1px solid #dde5ee;
+    flex-shrink: 0;
+}
+
+.photo-meta { font-size: 13px; line-height: 1.4; min-width: 0; }
+
+.photo-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: #d3ebe1;
+    color: #155e48;
+    margin-bottom: 4px;
+}
+
+.photo-badge.warn { background: #fef3c7; color: #92400e; }
+
+.photo-summary { margin: 2px 0 0; color: #1f2b38; overflow-wrap: anywhere; }
+
+.photo-areas { margin: 4px 0 0; font-size: 12px; color: #65758a; }
+
 #analytics {
     background: white;
     border: 1px solid #dde5ee;
@@ -284,6 +399,20 @@ footer {
         <dl id="claimDetails"></dl>
     </section>
 
+    <section id="photoPanel" aria-live="polite" hidden>
+        <div class="photo-header">
+            <h2>Damage Photos (Optional)</h2>
+            <span id="photoCount">0 / 5 uploaded</span>
+        </div>
+        <div class="photo-dropzone" id="photoDropzone">
+            <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" hidden>
+            <button type="button" id="photoButton" disabled>Upload Damage Photo</button>
+            <p>JPEG, PNG, or WebP up to 5 MB. Sarah inspects visible damage live — no repair cost or fault estimates.</p>
+        </div>
+        <p id="photoStatus" role="status"></p>
+        <div class="photo-list" id="photoList"></div>
+    </section>
+
     <section class="transcript">
         <h2>Live Agent Transcript</h2>
         <div id="messages" aria-live="polite">
@@ -321,6 +450,204 @@ const customerAvatar = document.getElementById("customerAvatar");
 const agentAvatar = document.getElementById("agentAvatar");
 const messages = document.getElementById("messages");
 const audio = document.getElementById("remoteAudio");
+const photoPanel = document.getElementById("photoPanel");
+const photoDropzone = document.getElementById("photoDropzone");
+const photoInput = document.getElementById("photoInput");
+const photoButton = document.getElementById("photoButton");
+const photoStatus = document.getElementById("photoStatus");
+const photoCount = document.getElementById("photoCount");
+const photoList = document.getElementById("photoList");
+
+const PHOTO_ALLOWED_STAGES = new Set([
+    "vehicle_selection",
+    "accident_details",
+    "claim_review",
+    "claim_created"
+]);
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_PHOTOS = 5;
+
+function setPhotoStatus(text, isError = false) {
+    photoStatus.textContent = text || "";
+    if (isError) {
+        photoStatus.classList.add("error");
+    } else {
+        photoStatus.classList.remove("error");
+    }
+}
+
+function resetPhotoPanel() {
+    photoPanel.hidden = true;
+    photoButton.disabled = true;
+    photoCount.textContent = "0 / " + MAX_PHOTOS + " uploaded";
+    photoList.textContent = "";
+    setPhotoStatus("");
+}
+
+function updatePhotoStage(session, stage) {
+    const allowed = Boolean(session && PHOTO_ALLOWED_STAGES.has(stage));
+    if (session) {
+        session.photoUploadAllowed = allowed;
+    }
+    if (allowed) {
+        photoPanel.hidden = false;
+        const used = session?.photoCount || 0;
+        photoButton.disabled = Boolean(session?.photoUploading) || used >= MAX_PHOTOS;
+    } else {
+        photoButton.disabled = true;
+        if (stage === "safety_escalation" || stage === "human_handoff") {
+            photoPanel.hidden = true;
+        }
+    }
+}
+
+function renderPhotoCard(photo, previewUrl) {
+    const card = document.createElement("div");
+    card.className = "photo-item";
+
+    if (previewUrl) {
+        const img = document.createElement("img");
+        img.className = "photo-thumb";
+        img.src = previewUrl;
+        img.alt = "Uploaded damage photo";
+        card.appendChild(img);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "photo-meta";
+
+    const badge = document.createElement("span");
+    badge.className = "photo-badge";
+    if (photo.analysis_status === "analyzed") {
+        badge.textContent = "Observed · " + readable(photo.severity_band || "analyzed");
+    } else if (photo.analysis_status === "not_vehicle") {
+        badge.className = "photo-badge warn";
+        badge.textContent = "Not a vehicle";
+    } else {
+        badge.className = "photo-badge warn";
+        badge.textContent = "Saved for review";
+    }
+
+    const summary = document.createElement("p");
+    summary.className = "photo-summary";
+    summary.textContent = photo.spoken_summary || "Photo attached.";
+
+    meta.append(badge, summary);
+
+    if (photo.damaged_areas && photo.damaged_areas.length) {
+        const areas = document.createElement("p");
+        areas.className = "photo-areas";
+        areas.textContent = "Areas: " + photo.damaged_areas.join(", ");
+        meta.appendChild(areas);
+    }
+
+    card.appendChild(meta);
+    photoList.appendChild(card);
+}
+
+function injectPhotoContext(session, agentContext) {
+    if (!agentContext || call !== session) return;
+    if (!session.dc || session.dc.readyState !== "open") return;
+
+    session.dc.send(JSON.stringify({
+        type: "conversation.item.create",
+        item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: agentContext }]
+        }
+    }));
+
+    if (
+        !session.customerSpeaking &&
+        !session.activeResponseId &&
+        !session.readback?.awaitingAnswer()
+    ) {
+        session.dc.send(JSON.stringify({ type: "response.create" }));
+    } else {
+        session.pendingPhotoResponse = true;
+    }
+}
+
+async function uploadDamagePhoto(file) {
+    const session = call;
+    if (!session || !session.workflowId || !session.photoUploadAllowed) {
+        setPhotoStatus("Verify your identity on an active call before uploading photos.", true);
+        return;
+    }
+    if (!file) return;
+
+    const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
+    if (file.type && !allowedTypes.includes(file.type)) {
+        setPhotoStatus("Please upload a JPEG, PNG, or WebP image.", true);
+        return;
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+        setPhotoStatus("Photo is too large (max 5 MB).", true);
+        return;
+    }
+    if ((session.photoCount || 0) >= MAX_PHOTOS) {
+        setPhotoStatus("Maximum of " + MAX_PHOTOS + " photos reached for this call.", true);
+        return;
+    }
+
+    session.photoUploading = true;
+    photoButton.disabled = true;
+    setPhotoStatus("Uploading and inspecting visible damage...");
+
+    const previewUrl =
+        typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : null;
+
+    try {
+        const response = await fetch("/workflow/photos", {
+            method: "POST",
+            headers: {
+                "Content-Type": file.type || "application/octet-stream",
+                "X-Workflow-Session": session.workflowId
+            },
+            body: file,
+            signal: session.abort.signal
+        });
+
+        const payload = await response.json().catch(() => ({}));
+        if (call !== session) return;
+
+        if (!response.ok || !payload.success) {
+            setPhotoStatus(
+                payload.detail || "Unable to upload photo. Please try again.",
+                true
+            );
+            return;
+        }
+
+        const photo = payload.photo;
+        session.photoCount = photo.photo_count || ((session.photoCount || 0) + 1);
+        photoCount.textContent =
+            session.photoCount + " / " + (photo.max_photos || MAX_PHOTOS) + " uploaded";
+
+        renderPhotoCard(photo, previewUrl);
+        setPhotoStatus(
+            photo.analysis_status === "not_vehicle"
+                ? "Image did not look like a vehicle — you can upload another photo."
+                : "Photo attached to your claim!"
+        );
+        injectPhotoContext(session, payload.agent_context);
+    } catch (error) {
+        if (call === session) {
+            setPhotoStatus("Upload failed. Please try again.", true);
+        }
+    } finally {
+        if (call === session) {
+            session.photoUploading = false;
+            photoButton.disabled =
+                !session.photoUploadAllowed ||
+                (session.photoCount || 0) >= MAX_PHOTOS;
+        }
+        photoInput.value = "";
+    }
+}
 
 const workflowPanel = document.createElement("div");
 
@@ -416,6 +743,7 @@ function showToolResult(session, name, result) {
     if (result.stage) {
         showWorkflow(duplicate ? "existing claim found" : result.stage);
         showSteps(result.stage);
+        updatePhotoStage(session, result.stage);
     }
 
     if (!result.success) return;
@@ -1109,6 +1437,17 @@ function handleEvent(session, event) {
                 }
             });
 
+            if (
+                session.pendingPhotoResponse &&
+                !session.customerSpeaking &&
+                !session.activeResponseId &&
+                !session.readback?.awaitingAnswer() &&
+                session.dc?.readyState === "open"
+            ) {
+                session.pendingPhotoResponse = false;
+                session.dc.send(JSON.stringify({ type: "response.create" }));
+            }
+
             break;
 
         case "error":
@@ -1142,6 +1481,7 @@ function endCall(text = "Call ended") {
 
     startButton.disabled = false;
     endButton.disabled = true;
+    photoButton.disabled = true;
 
     status(text);
 }
@@ -1170,6 +1510,7 @@ async function startCall() {
     showWorkflow("initializing");
     showSteps("");
     clearClaim();
+    resetPhotoPanel();
     shownMetrics = null;
     showMetrics(null);
 
@@ -1320,6 +1661,25 @@ async function startCall() {
 showMetrics(null);
 startButton.addEventListener("click", startCall);
 endButton.addEventListener("click", () => endCall());
+
+photoButton.addEventListener("click", () => photoInput.click());
+photoInput.addEventListener("change", event => {
+    const file = event.target?.files?.[0];
+    if (file) uploadDamagePhoto(file);
+});
+photoDropzone.addEventListener("dragover", event => {
+    event.preventDefault();
+    photoDropzone.classList.add("dragover");
+});
+photoDropzone.addEventListener("dragleave", () => {
+    photoDropzone.classList.remove("dragover");
+});
+photoDropzone.addEventListener("drop", event => {
+    event.preventDefault();
+    photoDropzone.classList.remove("dragover");
+    const file = event.dataTransfer?.files?.[0];
+    if (file) uploadDamagePhoto(file);
+});
 
 window.addEventListener("pagehide", () => endCall());
 

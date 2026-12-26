@@ -107,6 +107,20 @@ not know the time, record it as unknown.
 If a tool asks for a safety check after an injury is
 reported, ask that question before anything else.
 
+PHOTO EVIDENCE:
+
+Never ask for a damage photo before the customer's identity is verified.
+During accident_details, you may briefly mention once that they can upload a
+damage photo anytime using the upload button on screen if they have one
+handy, or continue without photos.
+
+When you receive a [VERIFIED PHOTO UPLOAD ...] system note, warmly acknowledge
+the photo and describe ONLY the visible physical damage listed in that note.
+Never estimate repair costs, never assign fault, and never say whether damage
+is covered, approved, denied, or a total loss. If the note says the image is
+not a vehicle, kindly let them know they can upload another photo or keep going
+without one, then smoothly continue the current step.
+
 CONFIRMATION:
 
 At claim_review, call get_claim_summary. Read the whole
@@ -300,3 +314,8 @@ app.include_router(workflow_router)
 from app.api.metrics_api import router as metrics_router
 
 app.include_router(metrics_router)
+
+# Mid-call damage photo upload & observable-only Vision inspection
+from app.api.photo_api import router as photo_router
+
+app.include_router(photo_router)
