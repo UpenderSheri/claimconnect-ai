@@ -467,6 +467,96 @@ const PHOTO_ALLOWED_STAGES = new Set([
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_PHOTOS = 5;
 
+const AUTO_END_DELAY_MS = 1200;
+const SILENCE_REPROMPT_MS = 15000;
+const SILENCE_END_MS = 20000;
+const WRAP_UP_GOODBYE_RE =
+    /\b(?:have a (?:great|good|wonderful|safe|nice) (?:day|evening|rest of your day)|goodbye|take care|thank you for calling|stay safe)\b/i;
+
+function isWrapUpGoodbye(text) {
+    const cleaned = (text || "").trim();
+    if (!cleaned || cleaned.endsWith("?")) return false;
+    return WRAP_UP_GOODBYE_RE.test(cleaned);
+}
+
+function clearGoodbyeTimer(session) {
+    if (!session) return;
+    if (session.goodbyeTimer) {
+        clearTimeout(session.goodbyeTimer);
+        session.goodbyeTimer = null;
+    }
+    session.pendingAutoEndResponseId = null;
+}
+
+function scheduleAutoGoodbye(session) {
+    if (!session || call !== session) return;
+    clearSilenceTimer(session);
+    session.pendingAutoEndResponseId = null;
+    session.goodbyeTimer = setTimeout(() => {
+        if (
+            call === session &&
+            !session.customerSpeaking &&
+            !session.activeResponseId
+        ) {
+            endCall("Call completed");
+        }
+    }, AUTO_END_DELAY_MS);
+}
+
+function clearSilenceTimer(session) {
+    if (!session) return;
+    if (session.silenceTimer) {
+        clearTimeout(session.silenceTimer);
+        session.silenceTimer = null;
+    }
+}
+
+function handleSilenceTimeout(session) {
+    if (call !== session) return;
+    session.silenceTimer = null;
+    if (
+        session.customerSpeaking ||
+        session.activeResponseId ||
+        session.photoUploading ||
+        session.pendingAutoEndResponseId ||
+        session.readback?.awaitingAnswer()
+    ) {
+        return;
+    }
+    if (!session.dc || session.dc.readyState !== "open") return;
+
+    const prompts = session.silencePrompts || 0;
+    if (prompts < 1) {
+        session.silencePrompts = prompts + 1;
+        session.dc.send(JSON.stringify({
+            type: "response.create",
+            response: {
+                instructions:
+                    "The customer has been quiet for a few seconds. Give one very brief, warm check-in (for example: 'Take your time — I'm still here whenever you're ready.') without repeating long instructions."
+            }
+        }));
+    } else {
+        endCall("Call ended after extended silence");
+    }
+}
+
+function armSilenceTimer(session) {
+    if (!session || call !== session) return;
+    clearSilenceTimer(session);
+    if (
+        session.customerSpeaking ||
+        session.activeResponseId ||
+        session.photoUploading ||
+        session.pendingAutoEndResponseId ||
+        session.readback?.awaitingAnswer()
+    ) {
+        return;
+    }
+    const delay =
+        (session.silencePrompts || 0) >= 1 ? SILENCE_END_MS : SILENCE_REPROMPT_MS;
+    session.silenceTimer = setTimeout(() => handleSilenceTimeout(session), delay);
+}
+
 function setPhotoStatus(text, isError = false) {
     photoStatus.textContent = text || "";
     if (isError) {
@@ -592,6 +682,8 @@ async function uploadDamagePhoto(file) {
     }
 
     session.photoUploading = true;
+    clearSilenceTimer(session);
+    clearGoodbyeTimer(session);
     photoButton.disabled = true;
     setPhotoStatus("Uploading and inspecting visible damage...");
 
@@ -744,6 +836,13 @@ function showToolResult(session, name, result) {
         showWorkflow(duplicate ? "existing claim found" : result.stage);
         showSteps(result.stage);
         updatePhotoStage(session, result.stage);
+        if (
+            result.stage === "claim_created" ||
+            result.stage === "safety_escalation" ||
+            result.stage === "human_handoff"
+        ) {
+            session.canAutoWrapUp = true;
+        }
     }
 
     if (!result.success) return;
@@ -753,6 +852,7 @@ function showToolResult(session, name, result) {
     } else if (result.claim) {
         const { claim_number, ...details } = result.claim;
         session.claimRecorded = true;
+        session.canAutoWrapUp = true;
         showClaim(
             duplicate
                 ? "Existing claim found. No new claim was created."
@@ -763,8 +863,10 @@ function showToolResult(session, name, result) {
     } else if (name === "get_claim_status" && result.claims?.length === 1) {
         const { claim_number, status_statement, ...details } =
             result.claims[0];
+        session.canAutoWrapUp = true;
         showClaim("Existing claim status", claim_number, details);
     } else if (name === "get_claim_status" && result.claims) {
+        session.canAutoWrapUp = true;
         showClaim("Existing claims", null, Object.fromEntries(
             result.claims.map(claim => [
                 claim.claim_number, claim.claim_status
@@ -1370,6 +1472,9 @@ function handleEvent(session, event) {
 
         case "input_audio_buffer.speech_started":
             session.customerSpeaking = true;
+            session.silencePrompts = 0;
+            clearSilenceTimer(session);
+            clearGoodbyeTimer(session);
             session.readback.customerSpoke();
             trace("customer spoke", session.readback.facts());
             customerStatus.textContent = "Speaking";
@@ -1384,6 +1489,8 @@ function handleEvent(session, event) {
 
         case "response.created":
             session.activeResponseId = event.response?.id;
+            clearSilenceTimer(session);
+            clearGoodbyeTimer(session);
             session.readback.responseCreated(event.response?.id);
             session.metrics?.responseStarted(event.response?.id);
 
@@ -1391,6 +1498,7 @@ function handleEvent(session, event) {
             break;
 
         case "output_audio_buffer.started":
+            clearSilenceTimer(session);
             session.readback.audioStarted(event.response_id);
             agentStatus.textContent = "Speaking";
             agentAvatar.classList.add("active");
@@ -1399,13 +1507,25 @@ function handleEvent(session, event) {
         case "output_audio_buffer.stopped":
         case "output_audio_buffer.cleared":
             if (event.type === "output_audio_buffer.stopped") {
+                session.lastStoppedAudioId = event.response_id;
                 session.readback.audioFinished(event.response_id);
             } else {
                 session.readback.audioInterrupted(event.response_id);
+                clearGoodbyeTimer(session);
             }
             trace(event.type, session.readback.facts());
             agentStatus.textContent = "Listening";
             agentAvatar.classList.remove("active");
+
+            if (
+                event.type === "output_audio_buffer.stopped" &&
+                session.pendingAutoEndResponseId &&
+                session.pendingAutoEndResponseId === event.response_id
+            ) {
+                scheduleAutoGoodbye(session);
+            } else if (event.type === "output_audio_buffer.stopped") {
+                armSilenceTimer(session);
+            }
             break;
 
         case "response.output_audio_transcript.delta":
@@ -1424,11 +1544,26 @@ function handleEvent(session, event) {
             }
 
             if (event.response?.status === "completed") {
+                const said = spokenText(event.response);
                 session.readback.responseCompleted(
                     event.response.id,
-                    spokenText(event.response),
+                    said,
                     event.response.usage?.output_token_details?.audio_tokens
                 );
+                const hasToolCalls = (event.response.output || []).some(
+                    item => item.type === "function_call"
+                );
+                if (
+                    !hasToolCalls &&
+                    session.canAutoWrapUp &&
+                    isWrapUpGoodbye(said)
+                ) {
+                    if (session.lastStoppedAudioId === event.response.id) {
+                        scheduleAutoGoodbye(session);
+                    } else {
+                        session.pendingAutoEndResponseId = event.response.id;
+                    }
+                }
             }
 
             processWorkflowTools(session, event).catch(() => {
@@ -1463,6 +1598,8 @@ function endCall(text = "Call ended") {
 
     if (session) {
         clearTimeout(session.timer);
+        clearSilenceTimer(session);
+        clearGoodbyeTimer(session);
         session.metrics?.end();
         session.abort.abort();
         session.dc?.close();
