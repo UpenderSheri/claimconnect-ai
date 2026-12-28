@@ -19,7 +19,7 @@ from pydantic import (
     StrictStr,
 )
 
-from app.business import clock, identity_service, policy_service
+from app.business import clock, identity_service, photo_service, policy_service
 from app.business.claim_service import (
     ClaimRequest,
     create_claim,
@@ -153,7 +153,10 @@ CLAIM_TOOL_SCHEMAS = [
         "Never guess or fill in a missing detail.",
         {
             "policy_number": _string("Policy number, for example CC-123456."),
-            "date_of_birth": _string("Date of birth as YYYY-MM-DD."),
+            "date_of_birth": _string(
+                "Date of birth normalized to YYYY-MM-DD (convert natural "
+                "spoken dates like 'April 12, 1985' before calling)."
+            ),
             "zip_code": _string("Five-digit ZIP code."),
         },
         ["policy_number", "date_of_birth", "zip_code"],
@@ -170,7 +173,10 @@ CLAIM_TOOL_SCHEMAS = [
         "Save or correct accident details the customer has stated. Send only "
         "details they gave. Any change requires a new claim summary.",
         {
-            "incident_date": _string("Accident date as YYYY-MM-DD."),
+            "incident_date": _string(
+                "Accident date normalized to YYYY-MM-DD (convert natural "
+                "spoken dates like 'yesterday' or 'December 23' before calling)."
+            ),
             "incident_time": _string(
                 "Local 24-hour time as HH:MM, or unknown if the customer "
                 "does not know."
@@ -341,15 +347,28 @@ def _already_submitted(session_id, claim) -> dict:
     )
 
 
-def _existing_duplicate(session_id, claim) -> dict:
+def _existing_duplicate(
+    session_id, claim, *, unattached_photos: int = 0
+) -> dict:
+    message = (
+        "This accident was already reported, so no new claim was created. "
+        "Share the existing claim number and say its status_statement."
+    )
+    extra = {}
+    if unattached_photos > 0:
+        message += (
+            " Photos uploaded on this call were not attached to the existing "
+            "claim; a representative can help add them."
+        )
+        extra["unattached_photos"] = unattached_photos
     return _finish_with_claim(
         session_id,
         claim,
-        "This accident was already reported, so no new claim was created. "
-        "Share the existing claim number and say its status_statement.",
+        message,
         "existing_duplicate_claim",
         existing_claim=True,
         status_statement=status_statement(claim),
+        **extra,
     )
 
 
@@ -552,7 +571,13 @@ def submit_claim(session_id, state, arguments):
             return _not_authorized(session_id)
         if is_session_claim(session_id, state["claim_number"]):
             return _already_submitted(session_id, claims[0])
-        return _existing_duplicate(session_id, claims[0])
+        return _existing_duplicate(
+            session_id,
+            claims[0],
+            unattached_photos=photo_service.count_unattached_session_photos(
+                session_id
+            ),
+        )
 
     if arguments.customer_response != "explicit_yes":
         if arguments.customer_response == "no":
@@ -587,7 +612,11 @@ def submit_claim(session_id, state, arguments):
     if submission.outcome == "already_submitted":
         return _already_submitted(session_id, claim)
     if submission.outcome == "same_accident":
-        return _existing_duplicate(session_id, claim)
+        return _existing_duplicate(
+            session_id,
+            claim,
+            unattached_photos=submission.unattached_photos,
+        )
     if submission.outcome == "not_authorized":
         return _not_authorized(session_id)
 

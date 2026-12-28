@@ -657,3 +657,124 @@ def test_page_does_not_call_a_duplicate_a_new_claim():
         "number": "CLM-2",
         "details": ["claim status", "in progress"],
     }
+
+
+# Vision API metrics and dashboard integration ------------------
+
+VISION_USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 200,
+    "total_tokens": 1200,
+    "prompt_tokens_details": {"cached_tokens": 200, "audio_tokens": 0},
+    "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0},
+}
+# Worked by hand from gpt-6-luna published rates (input $0.10/1M, cached $0.01/1M,
+# output $0.50/1M): uncached 800 x 0.10 + cached 200 x 0.01 + output 200 x 0.50
+# = 80 + 2 + 100 = 182 millionths = $0.000182.
+VISION_USAGE_COST = "0.000182"
+
+
+def test_vision_prices_match_verified_openai_page():
+    """Checked on 2026-12-27. Update with pricing.json, never alone."""
+    price = load_pricing("gpt-6-luna")
+    assert price is not None
+    assert price.verified_on == "2026-12-27"
+    assert price.source.startswith("https://developers.openai.com/")
+    assert price.rates == {
+        "input": {
+            "text": Decimal("0.10"),
+            "audio": Decimal("0.10"),
+            "image": Decimal("0.10"),
+        },
+        "cached_input": {
+            "text": Decimal("0.01"),
+            "audio": Decimal("0.01"),
+            "image": Decimal("0.01"),
+        },
+        "output": {"text": Decimal("0.50"), "audio": Decimal("0.50")},
+    }
+
+
+def test_vision_usage_combines_with_realtime_tokens_and_cost(metrics):
+    vision_price = load_pricing("gpt-6-luna")
+    metrics.response_finished("r1", "completed", USAGE)
+    metrics.vision_finished("v1", "gpt-6-luna", "completed", VISION_USAGE, vision_price)
+    # Duplicate call_id must not double-count.
+    metrics.vision_finished("v1", "gpt-6-luna", "completed", VISION_USAGE, vision_price)
+
+    snap = metrics.snapshot()
+    assert snap["vision"]["calls"] == 1
+    assert snap["vision"]["completed"] == 1
+    assert snap["vision"]["failed"] == 0
+    assert snap["vision"]["model"] == "gpt-6-luna"
+    assert snap["vision"]["tokens"] == {
+        "input": 1000,
+        "cached": 200,
+        "output": 200,
+        "total": 1200,
+    }
+    assert snap["vision"]["cost"]["status"] == "estimated"
+    assert snap["vision"]["cost"]["amount"] == VISION_USAGE_COST
+
+    # Combined conversation totals include both Realtime and Vision.
+    assert snap["tokens"]["input"] == 2000
+    assert snap["tokens"]["cached"] == 700
+    assert snap["tokens"]["output"] == 350
+    assert snap["tokens"]["total"] == 2350
+    # 0.015400 + 0.000182 = 0.015582
+    assert snap["cost"]["status"] == "estimated"
+    assert snap["cost"]["amount"] == "0.015582"
+    assert snap["cost"]["breakdown"]["vision"] == VISION_USAGE_COST
+
+
+def test_vision_missing_price_or_usage_marks_cost_unavailable(metrics):
+    metrics.response_finished("r1", "completed", USAGE)
+    metrics.vision_finished("v1", "unknown-vision-model", "completed", VISION_USAGE, None)
+    snap = metrics.snapshot()
+    assert snap["vision"]["cost"]["status"] == "unavailable"
+    assert snap["cost"]["status"] == "unavailable"
+    assert "unknown-vision-model" in snap["cost"]["reason"]
+
+    m2 = ConversationMetrics(MODEL, load_pricing(MODEL), Time())
+    m2.response_finished("r1", "completed", USAGE)
+    m2.vision_finished("v2", "gpt-6-luna", "failed", None, load_pricing("gpt-6-luna"))
+    snap2 = m2.snapshot()
+    assert snap2["vision"]["incomplete_usage"] == 1
+    assert snap2["cost"]["status"] == "unavailable"
+    assert "Vision call(s)" in snap2["cost"]["reason"]
+
+
+@needs_node
+def test_dashboard_displays_vision_tokens_and_combined_cost():
+    m = ConversationMetrics(MODEL, load_pricing(MODEL), Time())
+    m.response_finished("a", "completed", USAGE)
+    m.vision_finished(
+        "v1", "gpt-6-luna", "completed", VISION_USAGE, load_pricing("gpt-6-luna")
+    )
+    m.tool_finished("t", True, claim_created=True)
+    snap = m.snapshot()
+
+    out = page(
+        """
+    startMetrics(); await settle();
+    out.allTiles = Object.fromEntries(elements.metrics.children
+        .map(t => [t.children[0].textContent,
+                   [t.children[1].textContent, t.children[2].textContent]]));
+    out.headline = elements.metricHeadline.textContent;
+    out.footnote = elements.metricFootnote.textContent;
+    """,
+        snap,
+    )
+    assert out["allTiles"]["Vision photo analysis"][0] == "1 photo"
+    assert "1,200 tokens" in out["allTiles"]["Vision photo analysis"][1]
+    assert "gpt-6-luna" in out["allTiles"]["Vision photo analysis"][1]
+    assert out["allTiles"]["Total tokens"] == [
+        "2,350",
+        "input + output (incl. 1,200 vision)",
+    ]
+    assert out["allTiles"]["Estimated OpenAI cost"] == [
+        "$0.0156",
+        "estimate incl. Vision, not a bill",
+    ]
+    assert "1 vision" in out["headline"]
+    assert "Vision token counts are recorded on the server" in out["footnote"]

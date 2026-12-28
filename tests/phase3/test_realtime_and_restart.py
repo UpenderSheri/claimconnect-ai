@@ -151,7 +151,11 @@ globalThis.window = { addEventListener() {} };
 const fetched = [], sent = [], bodies = [], logs = [];
 console.info = (...parts) => logs.push(parts.join(" "));
 let clock = 0;
-performance.now = () => clock;
+Object.defineProperty(performance, "now", {
+    value: () => clock,
+    configurable: true,
+    writable: true
+});
 let reply = {};
 globalThis.fetch = async (url, options) => {
     const body = JSON.parse(options.body);

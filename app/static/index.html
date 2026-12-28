@@ -175,6 +175,126 @@ button:disabled {
 #claimDetails dt { color: #65758a; }
 #claimDetails dd { margin: 0; overflow-wrap: anywhere; }
 
+#photoPanel {
+    background: white;
+    border: 1px solid #dde5ee;
+    border-radius: 16px;
+    padding: 20px 24px;
+    margin-bottom: 20px;
+}
+
+.photo-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.photo-header h2 { margin: 0; font-size: 18px; }
+
+#photoCount {
+    font-size: 13px;
+    color: #65758a;
+    font-weight: 600;
+}
+
+.photo-dropzone {
+    margin-top: 12px;
+    padding: 16px;
+    border: 2px dashed #c2d1e0;
+    border-radius: 12px;
+    background: #f8fafc;
+    text-align: center;
+    transition: border-color 0.2s, background 0.2s;
+}
+
+.photo-dropzone.dragover {
+    border-color: #15805d;
+    background: #e6f3ee;
+}
+
+.photo-dropzone.locked {
+    opacity: 0.72;
+    background: #f3f6fa;
+}
+
+.photo-dropzone p {
+    margin: 6px 0 0;
+    font-size: 13px;
+    color: #65758a;
+}
+
+#photoButton {
+    background: #15805d;
+    color: white;
+    border: none;
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+#photoButton:disabled {
+    background: #b6c4d4;
+    cursor: not-allowed;
+}
+
+#photoStatus {
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: #155e48;
+    min-height: 1.2em;
+}
+
+#photoStatus.error { color: #b42318; }
+
+.photo-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.photo-item {
+    border: 1px solid #dde5ee;
+    border-radius: 12px;
+    padding: 10px;
+    background: #fcfdff;
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+}
+
+.photo-thumb {
+    width: 64px;
+    height: 64px;
+    object-fit: cover;
+    border-radius: 8px;
+    border: 1px solid #dde5ee;
+    flex-shrink: 0;
+}
+
+.photo-meta { font-size: 13px; line-height: 1.4; min-width: 0; }
+
+.photo-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: #d3ebe1;
+    color: #155e48;
+    margin-bottom: 4px;
+}
+
+.photo-badge.warn { background: #fef3c7; color: #92400e; }
+
+.photo-summary { margin: 2px 0 0; color: #1f2b38; overflow-wrap: anywhere; }
+
+.photo-areas { margin: 4px 0 0; font-size: 12px; color: #65758a; }
+
 #analytics {
     background: white;
     border: 1px solid #dde5ee;
@@ -284,6 +404,20 @@ footer {
         <dl id="claimDetails"></dl>
     </section>
 
+    <section id="photoPanel" aria-live="polite">
+        <div class="photo-header">
+            <h2>Damage Photos (Optional)</h2>
+            <span id="photoCount">0 / 5 uploaded</span>
+        </div>
+        <div class="photo-dropzone locked" id="photoDropzone">
+            <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" hidden>
+            <button type="button" id="photoButton" disabled>Upload Damage Photo</button>
+            <p>JPEG, PNG, or WebP up to 5 MB. Sarah inspects visible damage live — no repair cost or fault estimates.</p>
+        </div>
+        <p id="photoStatus" role="status">Unlocks automatically after identity verification.</p>
+        <div class="photo-list" id="photoList"></div>
+    </section>
+
     <section class="transcript">
         <h2>Live Agent Transcript</h2>
         <div id="messages" aria-live="polite">
@@ -321,6 +455,361 @@ const customerAvatar = document.getElementById("customerAvatar");
 const agentAvatar = document.getElementById("agentAvatar");
 const messages = document.getElementById("messages");
 const audio = document.getElementById("remoteAudio");
+const photoPanel = document.getElementById("photoPanel");
+const photoDropzone = document.getElementById("photoDropzone");
+const photoInput = document.getElementById("photoInput");
+const photoButton = document.getElementById("photoButton");
+const photoStatus = document.getElementById("photoStatus");
+const photoCount = document.getElementById("photoCount");
+const photoList = document.getElementById("photoList");
+
+const PHOTO_ALLOWED_STAGES = new Set([
+    "vehicle_selection",
+    "accident_details",
+    "claim_review",
+    "claim_created"
+]);
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_PHOTOS = 5;
+
+const AUTO_END_DELAY_MS = 1200;
+const SILENCE_REPROMPT_MS = 15000;
+const SILENCE_END_MS = 20000;
+const NO_AUTO_END_STAGES = new Set([
+    "safety_escalation",
+    "human_handoff"
+]);
+const WRAP_UP_GOODBYE_RE =
+    /\b(?:have a (?:great|good|wonderful|safe|nice) (?:day|evening|rest of your day)|goodbye|take care|thank you for calling)\b/i;
+
+function isWrapUpGoodbye(text) {
+    const cleaned = (text || "").trim();
+    if (!cleaned || cleaned.endsWith("?")) return false;
+    return WRAP_UP_GOODBYE_RE.test(cleaned);
+}
+
+function clearGoodbyeTimer(session) {
+    if (!session) return;
+    if (session.goodbyeTimer) {
+        clearTimeout(session.goodbyeTimer);
+        session.goodbyeTimer = null;
+    }
+    session.pendingAutoEndResponseId = null;
+}
+
+function isAutoEndBlocked(session) {
+    return Boolean(
+        !session ||
+        session.autoWrapUpBlocked ||
+        NO_AUTO_END_STAGES.has(session.currentStage)
+    );
+}
+
+function scheduleAutoGoodbye(session) {
+    if (!session || call !== session || isAutoEndBlocked(session)) {
+        clearGoodbyeTimer(session);
+        return;
+    }
+    clearSilenceTimer(session);
+    session.pendingAutoEndResponseId = null;
+    session.goodbyeTimer = setTimeout(() => {
+        if (
+            call === session &&
+            !isAutoEndBlocked(session) &&
+            !session.customerSpeaking &&
+            !session.activeResponseId &&
+            !session.audioPlaying
+        ) {
+            endCall("Call completed");
+        }
+    }, AUTO_END_DELAY_MS);
+}
+
+function clearSilenceTimer(session) {
+    if (!session) return;
+    if (session.silenceTimer) {
+        clearTimeout(session.silenceTimer);
+        session.silenceTimer = null;
+    }
+}
+
+function canRunSilenceTimer(session) {
+    if (!session || call !== session) return false;
+    if (
+        session.customerSpeaking ||
+        session.activeResponseId ||
+        session.audioPlaying ||
+        session.photoUploading ||
+        (session.toolsInFlight || 0) > 0 ||
+        session.pendingAutoEndResponseId ||
+        session.goodbyeTimer ||
+        session.readback?.awaitingAnswer() ||
+        isAutoEndBlocked(session)
+    ) {
+        return false;
+    }
+    return true;
+}
+
+function handleSilenceTimeout(session) {
+    if (call !== session) return;
+    session.silenceTimer = null;
+    if (!canRunSilenceTimer(session)) {
+        return;
+    }
+    if (!session.dc || session.dc.readyState !== "open") return;
+
+    const prompts = session.silencePrompts || 0;
+    if (prompts < 1) {
+        session.silencePrompts = prompts + 1;
+        session.dc.send(JSON.stringify({
+            type: "response.create",
+            response: {
+                instructions:
+                    "The customer has been quiet for a few seconds. Give one very brief, warm check-in (for example: 'Take your time — I'm still here whenever you're ready.') without repeating long instructions."
+            }
+        }));
+    } else {
+        endCall("Call ended after extended silence");
+    }
+}
+
+function armSilenceTimer(session) {
+    if (!session || call !== session) return;
+    clearSilenceTimer(session);
+    if (!canRunSilenceTimer(session)) {
+        return;
+    }
+    const delay =
+        (session.silencePrompts || 0) >= 1 ? SILENCE_END_MS : SILENCE_REPROMPT_MS;
+    session.silenceTimer = setTimeout(() => handleSilenceTimeout(session), delay);
+}
+
+function setPhotoStatus(text, isError = false) {
+    photoStatus.textContent = text || "";
+    if (isError) {
+        photoStatus.classList.add("error");
+    } else {
+        photoStatus.classList.remove("error");
+    }
+}
+
+function resetPhotoPanel() {
+    photoPanel.hidden = false;
+    photoDropzone.classList.add("locked");
+    photoButton.disabled = true;
+    photoCount.textContent = "0 / " + MAX_PHOTOS + " uploaded";
+    photoList.textContent = "";
+    setPhotoStatus("Unlocks automatically after identity verification.");
+}
+
+function updatePhotoStage(session, stage, options = {}) {
+    const duplicate = Boolean(options.duplicate);
+    const allowed = Boolean(
+        session &&
+        !duplicate &&
+        PHOTO_ALLOWED_STAGES.has(stage)
+    );
+    if (session) {
+        session.photoUploadAllowed = allowed;
+    }
+    photoPanel.hidden = false;
+    if (allowed) {
+        photoDropzone.classList.remove("locked");
+        const used = session?.photoCount || 0;
+        photoButton.disabled = Boolean(session?.photoUploading) || used >= MAX_PHOTOS;
+        if (used === 0 && !session?.photoUploading) {
+            setPhotoStatus("Verified — you can upload a damage photo anytime during this call.");
+        }
+    } else {
+        photoDropzone.classList.add("locked");
+        photoButton.disabled = true;
+        if (stage === "safety_escalation") {
+            setPhotoStatus("Photo upload is paused during safety escalation.", true);
+        } else if (stage === "safety_check") {
+            setPhotoStatus("Photo upload is paused until safety is confirmed.", true);
+        } else if (duplicate) {
+            setPhotoStatus(
+                (session?.photoCount || 0) > 0
+                    ? "Existing claim matched — earlier photos were not attached to the existing claim; a representative can help add them."
+                    : "Existing claim matched — photo upload is only available for a new claim created on this call."
+            );
+        } else if (stage === "human_handoff") {
+            setPhotoStatus("Photo upload is unavailable for this call.");
+        } else if (stage === "claim_status") {
+            setPhotoStatus("Photo upload is only available during new claim intake.");
+        } else {
+            setPhotoStatus("Unlocks automatically after identity verification.");
+        }
+    }
+}
+
+function renderPhotoCard(photo, previewUrl) {
+    const card = document.createElement("div");
+    card.className = "photo-item";
+
+    if (previewUrl) {
+        const img = document.createElement("img");
+        img.className = "photo-thumb";
+        img.src = previewUrl;
+        img.alt = "Uploaded damage photo";
+        card.appendChild(img);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "photo-meta";
+
+    const badge = document.createElement("span");
+    badge.className = "photo-badge";
+    if (photo.analysis_status === "analyzed") {
+        badge.textContent = "Observed · " + readable(photo.severity_band || "analyzed");
+    } else if (photo.analysis_status === "not_vehicle") {
+        badge.className = "photo-badge warn";
+        badge.textContent = "Not a vehicle";
+    } else {
+        badge.className = "photo-badge warn";
+        badge.textContent = "Saved for review";
+    }
+
+    const summary = document.createElement("p");
+    summary.className = "photo-summary";
+    summary.textContent = photo.spoken_summary || "Photo attached.";
+
+    meta.append(badge, summary);
+
+    if (photo.damaged_areas && photo.damaged_areas.length) {
+        const areas = document.createElement("p");
+        areas.className = "photo-areas";
+        areas.textContent = "Areas: " + photo.damaged_areas.join(", ");
+        meta.appendChild(areas);
+    }
+
+    card.appendChild(meta);
+    photoList.appendChild(card);
+}
+
+function injectPhotoContext(session, agentContext) {
+    if (!agentContext || call !== session) return;
+    if (!session.dc || session.dc.readyState !== "open") return;
+
+    session.dc.send(JSON.stringify({
+        type: "conversation.item.create",
+        item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: agentContext }]
+        }
+    }));
+
+    if (
+        !session.customerSpeaking &&
+        !session.activeResponseId &&
+        !session.readback?.awaitingAnswer()
+    ) {
+        session.dc.send(JSON.stringify({ type: "response.create" }));
+    } else {
+        session.pendingPhotoResponse = true;
+    }
+}
+
+async function uploadDamagePhoto(file) {
+    const session = call;
+    if (!session || !session.workflowId || !session.photoUploadAllowed) {
+        setPhotoStatus("Verify your identity on an active call before uploading photos.", true);
+        return;
+    }
+    if (!file) return;
+
+    const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
+    if (file.type && !allowedTypes.includes(file.type)) {
+        setPhotoStatus("Please upload a JPEG, PNG, or WebP image.", true);
+        return;
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+        setPhotoStatus("Photo is too large (max 5 MB).", true);
+        return;
+    }
+    if ((session.photoCount || 0) >= MAX_PHOTOS) {
+        setPhotoStatus("Maximum of " + MAX_PHOTOS + " photos reached for this call.", true);
+        return;
+    }
+
+    session.photoUploading = true;
+    clearSilenceTimer(session);
+    clearGoodbyeTimer(session);
+    photoButton.disabled = true;
+    setPhotoStatus("Uploading and inspecting visible damage...");
+
+    const previewUrl =
+        typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : null;
+
+    try {
+        const response = await fetch("/workflow/photos", {
+            method: "POST",
+            headers: {
+                "Content-Type": file.type || "application/octet-stream",
+                "X-Workflow-Session": session.workflowId
+            },
+            body: file,
+            signal: session.abort.signal
+        });
+
+        const payload = await response.json().catch(() => ({}));
+        if (call !== session) return;
+
+        if (!response.ok || !payload.success) {
+            setPhotoStatus(
+                payload.detail || "Unable to upload photo. Please try again.",
+                true
+            );
+            return;
+        }
+
+        const photo = payload.photo;
+        if (payload.metrics && session.metrics) {
+            session.metrics.snapshot = payload.metrics;
+            showMetrics(session.metrics);
+        }
+        session.photoCount = photo.photo_count || ((session.photoCount || 0) + 1);
+        photoCount.textContent =
+            session.photoCount + " / " + (photo.max_photos || MAX_PHOTOS) + " uploaded";
+
+        renderPhotoCard(photo, previewUrl);
+        if (photo.analysis_status === "not_vehicle") {
+            setPhotoStatus(
+                "Image did not look like a vehicle — you can upload another photo."
+            );
+        } else if (photo.linked_claim_id !== null && photo.linked_claim_id !== undefined) {
+            setPhotoStatus("Photo attached to your claim!");
+        } else {
+            setPhotoStatus(
+                "Photo saved — will attach automatically when your claim is submitted."
+            );
+        }
+        if (
+            session.photoUploadAllowed &&
+            !isAutoEndBlocked(session) &&
+            session.currentStage !== "safety_check"
+        ) {
+            injectPhotoContext(session, payload.agent_context);
+        }
+    } catch (error) {
+        if (call === session) {
+            setPhotoStatus("Upload failed. Please try again.", true);
+        }
+    } finally {
+        if (call === session) {
+            session.photoUploading = false;
+            photoButton.disabled =
+                !session.photoUploadAllowed ||
+                (session.photoCount || 0) >= MAX_PHOTOS;
+            armSilenceTimer(session);
+        }
+        photoInput.value = "";
+    }
+}
 
 const workflowPanel = document.createElement("div");
 
@@ -414,8 +903,18 @@ function showToolResult(session, name, result) {
     const duplicate = result.claim_outcome === "existing_duplicate_claim";
 
     if (result.stage) {
+        session.currentStage = result.stage;
         showWorkflow(duplicate ? "existing claim found" : result.stage);
         showSteps(result.stage);
+        updatePhotoStage(session, result.stage, { duplicate });
+        if (NO_AUTO_END_STAGES.has(result.stage)) {
+            session.canAutoWrapUp = false;
+            session.autoWrapUpBlocked = true;
+            clearGoodbyeTimer(session);
+            clearSilenceTimer(session);
+        } else if (result.stage === "claim_created" && !session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
     }
 
     if (!result.success) return;
@@ -425,6 +924,9 @@ function showToolResult(session, name, result) {
     } else if (result.claim) {
         const { claim_number, ...details } = result.claim;
         session.claimRecorded = true;
+        if (!session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
         showClaim(
             duplicate
                 ? "Existing claim found. No new claim was created."
@@ -432,11 +934,22 @@ function showToolResult(session, name, result) {
             claim_number,
             details
         );
+        if (!duplicate && (session.photoCount || 0) > 0) {
+            setPhotoStatus(
+                "Uploaded photos are now attached to claim " + claim_number + "."
+            );
+        }
     } else if (name === "get_claim_status" && result.claims?.length === 1) {
         const { claim_number, status_statement, ...details } =
             result.claims[0];
+        if (!session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
         showClaim("Existing claim status", claim_number, details);
     } else if (name === "get_claim_status" && result.claims) {
+        if (!session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
         showClaim("Existing claims", null, Object.fromEntries(
             result.claims.map(claim => [
                 claim.claim_number, claim.claim_status
@@ -767,11 +1280,16 @@ function showMetrics(metrics) {
     const data = metrics?.snapshot;
     const responses = data?.responses;
     const tokens = data?.tokens || {};
+    const vision = data?.vision;
+    const hasVision = Boolean(vision && vision.calls > 0);
     const calls = data?.function_calls;
     const cost = data?.cost;
     const duration = metrics ? durationText(metrics.seconds()) : "—";
     const amount = cost?.status === "estimated"
         ? "$" + Number(cost.amount).toFixed(4)
+        : null;
+    const visionAmount = vision?.cost?.status === "estimated"
+        ? "$" + Number(vision.cost.amount).toFixed(4)
         : null;
 
     const extra = (count, label) => count ? count + " " + label : null;
@@ -780,7 +1298,25 @@ function showMetrics(metrics) {
         ? Math.round(100 * tokens.cached / tokens.input) + "% of input"
         : null;
 
-    const tiles = [
+    const tiles = [];
+    if (hasVision) {
+        tiles.push([
+            "Vision photo analysis",
+            countText(vision.calls) + (vision.calls === 1 ? " photo" : " photos"),
+            join([
+                vision.tokens?.total !== null && vision.tokens?.total !== undefined
+                    ? countText(vision.tokens.total) + " tokens"
+                    : null,
+                visionAmount
+                    ? "est. " + visionAmount
+                    : vision.cost?.status === "unavailable"
+                        ? "cost unavailable"
+                        : null,
+                vision.model
+            ])
+        ]);
+    }
+    tiles.push(
         ["LLM responses", countText(responses?.completed), responses && join([
             "completed",
             extra(responses.interrupted, "interrupted"),
@@ -795,17 +1331,30 @@ function showMetrics(metrics) {
         ["Call duration", duration, "minutes:seconds"],
         ["New claim created",
             data ? (data.claim_created ? "Yes" : "No") : "—", ""],
-        ["Input tokens", countText(tokens.input),
-            splitText(tokens.input_text, tokens.input_audio)],
+        ["Input tokens", countText(tokens.input), join([
+            splitText(tokens.input_text, tokens.input_audio),
+            hasVision && vision.tokens?.input !== null && vision.tokens?.input !== undefined
+                ? countText(vision.tokens.input) + " vision"
+                : null
+        ])],
         ["Cached input tokens", countText(tokens.cached), join([
             splitText(tokens.cached_text, tokens.cached_audio), cachedShare
         ])],
-        ["Output tokens", countText(tokens.output),
-            splitText(tokens.output_text, tokens.output_audio)],
-        ["Total tokens", countText(tokens.total), "input + output"],
+        ["Output tokens", countText(tokens.output), join([
+            splitText(tokens.output_text, tokens.output_audio),
+            hasVision && vision.tokens?.output !== null && vision.tokens?.output !== undefined
+                ? countText(vision.tokens.output) + " vision"
+                : null
+        ])],
+        ["Total tokens", countText(tokens.total),
+            hasVision && vision.tokens?.total !== null && vision.tokens?.total !== undefined
+                ? "input + output (incl. " + countText(vision.tokens.total) + " vision)"
+                : "input + output"],
         ["Estimated OpenAI cost", amount || "Not available",
-            amount ? "estimate, not a bill" : cost?.reason || ""]
-    ];
+            amount
+                ? (hasVision ? "estimate incl. Vision, not a bill" : "estimate, not a bill")
+                : cost?.reason || ""]
+    );
 
     const list = document.getElementById("metrics");
     list.textContent = "";
@@ -826,6 +1375,7 @@ function showMetrics(metrics) {
     document.getElementById("metricHeadline").textContent = data
         ? join([
             countText(responses.completed) + " responses",
+            hasVision ? countText(vision.calls) + " vision" : null,
             countText(calls.total) + " function calls",
             countText(tokens.total) + " tokens",
             duration,
@@ -842,8 +1392,15 @@ function showMetrics(metrics) {
               responses.incomplete_usage + " response(s), so token totals " +
               "may be low."
             : null,
-        "Token counts come from OpenAI events reported by this browser. " +
-            "Cached tokens are included in input tokens.",
+        vision?.incomplete_usage
+            ? "OpenAI reported incomplete usage for " +
+              vision.incomplete_usage + " Vision call(s), so token totals " +
+              "may be low."
+            : null,
+        hasVision
+            ? "Realtime token counts come from OpenAI events reported by this browser; Vision token counts are recorded on the server. Cached tokens are included in input tokens."
+            : "Token counts come from OpenAI events reported by this browser. " +
+              "Cached tokens are included in input tokens.",
         "Cost is an estimate at OpenAI list prices" +
             (amount ? " checked " + cost.prices_verified_on : "") +
             ", not an OpenAI bill."
@@ -933,34 +1490,42 @@ async function processWorkflowTools(session, event) {
                 if (session.readback.awaitingAnswer()) waitForCustomer = true;
             } else {
                 session.metrics?.toolStarted(item.call_id);
+                session.toolsInFlight = (session.toolsInFlight || 0) + 1;
+                clearSilenceTimer(session);
                 calledServer = true;
 
-                const response = await fetch("/workflow/tool", {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "X-Workflow-Session": session.workflowId
-                    },
-                    body: JSON.stringify({
-                        tool_name: item.name,
-                        arguments: toolArguments
-                    }),
-                    signal: session.abort.signal
-                });
+                try {
+                    const response = await fetch("/workflow/tool", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "X-Workflow-Session": session.workflowId
+                        },
+                        body: JSON.stringify({
+                            tool_name: item.name,
+                            arguments: toolArguments
+                        }),
+                        signal: session.abort.signal
+                    });
 
-                if (response.status === 400) {
-                    // The server's message says what to correct.
-                    const detail = (await response.json()).detail;
-                    result = {
-                        success: false,
-                        error: typeof detail === "string"
-                            ? detail
-                            : "Invalid request."
-                    };
-                } else if (!response.ok) {
-                    throw new Error("Workflow API failed");
-                } else {
-                    result = await response.json();
+                    if (response.status === 400) {
+                        // The server's message says what to correct.
+                        const detail = (await response.json()).detail;
+                        result = {
+                            success: false,
+                            error: typeof detail === "string"
+                                ? detail
+                                : "Invalid request."
+                        };
+                    } else if (!response.ok) {
+                        throw new Error("Workflow API failed");
+                    } else {
+                        result = await response.json();
+                    }
+                } finally {
+                    session.toolsInFlight = Math.max(
+                        0, (session.toolsInFlight || 1) - 1
+                    );
                 }
 
                 session.metrics?.toolFinished(item.call_id, result);
@@ -1042,6 +1607,9 @@ function handleEvent(session, event) {
 
         case "input_audio_buffer.speech_started":
             session.customerSpeaking = true;
+            session.silencePrompts = 0;
+            clearSilenceTimer(session);
+            clearGoodbyeTimer(session);
             session.readback.customerSpoke();
             trace("customer spoke", session.readback.facts());
             customerStatus.textContent = "Speaking";
@@ -1052,10 +1620,13 @@ function handleEvent(session, event) {
             session.customerSpeaking = false;
             customerStatus.textContent = "Microphone active";
             customerAvatar.classList.remove("active");
+            armSilenceTimer(session);
             break;
 
         case "response.created":
             session.activeResponseId = event.response?.id;
+            clearSilenceTimer(session);
+            clearGoodbyeTimer(session);
             session.readback.responseCreated(event.response?.id);
             session.metrics?.responseStarted(event.response?.id);
 
@@ -1063,6 +1634,8 @@ function handleEvent(session, event) {
             break;
 
         case "output_audio_buffer.started":
+            session.audioPlaying = true;
+            clearSilenceTimer(session);
             session.readback.audioStarted(event.response_id);
             agentStatus.textContent = "Speaking";
             agentAvatar.classList.add("active");
@@ -1070,14 +1643,28 @@ function handleEvent(session, event) {
 
         case "output_audio_buffer.stopped":
         case "output_audio_buffer.cleared":
+            session.audioPlaying = false;
             if (event.type === "output_audio_buffer.stopped") {
+                session.lastStoppedAudioId = event.response_id;
                 session.readback.audioFinished(event.response_id);
             } else {
                 session.readback.audioInterrupted(event.response_id);
+                clearGoodbyeTimer(session);
             }
             trace(event.type, session.readback.facts());
             agentStatus.textContent = "Listening";
             agentAvatar.classList.remove("active");
+
+            if (
+                event.type === "output_audio_buffer.stopped" &&
+                session.pendingAutoEndResponseId &&
+                session.pendingAutoEndResponseId === event.response_id &&
+                !isAutoEndBlocked(session)
+            ) {
+                scheduleAutoGoodbye(session);
+            } else {
+                armSilenceTimer(session);
+            }
             break;
 
         case "response.output_audio_transcript.delta":
@@ -1095,12 +1682,29 @@ function handleEvent(session, event) {
                 session.activeResponseId = null;
             }
 
+            let hasToolCalls = false;
             if (event.response?.status === "completed") {
+                const said = spokenText(event.response);
                 session.readback.responseCompleted(
                     event.response.id,
-                    spokenText(event.response),
+                    said,
                     event.response.usage?.output_token_details?.audio_tokens
                 );
+                hasToolCalls = (event.response.output || []).some(
+                    item => item.type === "function_call"
+                );
+                if (
+                    !hasToolCalls &&
+                    session.canAutoWrapUp &&
+                    !isAutoEndBlocked(session) &&
+                    isWrapUpGoodbye(said)
+                ) {
+                    if (session.lastStoppedAudioId === event.response.id) {
+                        scheduleAutoGoodbye(session);
+                    } else {
+                        session.pendingAutoEndResponseId = event.response.id;
+                    }
+                }
             }
 
             processWorkflowTools(session, event).catch(() => {
@@ -1108,6 +1712,21 @@ function handleEvent(session, event) {
                     status("Workflow processing error");
                 }
             });
+
+            if (
+                session.pendingPhotoResponse &&
+                !session.customerSpeaking &&
+                !session.activeResponseId &&
+                !session.readback?.awaitingAnswer() &&
+                !isAutoEndBlocked(session) &&
+                session.currentStage !== "safety_check" &&
+                session.dc?.readyState === "open"
+            ) {
+                session.pendingPhotoResponse = false;
+                session.dc.send(JSON.stringify({ type: "response.create" }));
+            } else if (!hasToolCalls && !session.audioPlaying) {
+                armSilenceTimer(session);
+            }
 
             break;
 
@@ -1124,6 +1743,8 @@ function endCall(text = "Call ended") {
 
     if (session) {
         clearTimeout(session.timer);
+        clearSilenceTimer(session);
+        clearGoodbyeTimer(session);
         session.metrics?.end();
         session.abort.abort();
         session.dc?.close();
@@ -1142,6 +1763,8 @@ function endCall(text = "Call ended") {
 
     startButton.disabled = false;
     endButton.disabled = true;
+    photoButton.disabled = true;
+    photoDropzone.classList.add("locked");
 
     status(text);
 }
@@ -1155,7 +1778,11 @@ async function startCall() {
         transcripts: new Map(),
         processedCalls: new Set(),
         customerSpeaking: false,
+        audioPlaying: false,
+        toolsInFlight: 0,
         activeResponseId: null,
+        currentStage: "understand_intent",
+        autoWrapUpBlocked: false,
         readback: createReadback(),
         claimRecorded: false,
         confirmationToken: null,
@@ -1170,6 +1797,7 @@ async function startCall() {
     showWorkflow("initializing");
     showSteps("");
     clearClaim();
+    resetPhotoPanel();
     shownMetrics = null;
     showMetrics(null);
 
@@ -1265,7 +1893,7 @@ async function startCall() {
                 type: "response.create",
                 response: {
                     instructions:
-                        "Introduce yourself as Sarah, the ClaimConnect AI insurance claims assistant. Greet the caller naturally and ask how you can help."
+                        "Give one brief, warm greeting as Sarah from ClaimConnect AI and ask whether they are reporting a new accident or checking on an existing claim. Do not greet twice."
                 }
             }));
         };
@@ -1320,6 +1948,25 @@ async function startCall() {
 showMetrics(null);
 startButton.addEventListener("click", startCall);
 endButton.addEventListener("click", () => endCall());
+
+photoButton.addEventListener("click", () => photoInput.click());
+photoInput.addEventListener("change", event => {
+    const file = event.target?.files?.[0];
+    if (file) uploadDamagePhoto(file);
+});
+photoDropzone.addEventListener("dragover", event => {
+    event.preventDefault();
+    photoDropzone.classList.add("dragover");
+});
+photoDropzone.addEventListener("dragleave", () => {
+    photoDropzone.classList.remove("dragover");
+});
+photoDropzone.addEventListener("drop", event => {
+    event.preventDefault();
+    photoDropzone.classList.remove("dragover");
+    const file = event.dataTransfer?.files?.[0];
+    if (file) uploadDamagePhoto(file);
+});
 
 window.addEventListener("pagehide", () => endCall());
 

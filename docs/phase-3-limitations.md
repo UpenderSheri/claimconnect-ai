@@ -62,10 +62,34 @@ and HTTPS only.
   (default `America/Chicago`). Near midnight, a caller in a timezone further east
   may have today's date refused as a future date.
 
+## Photo uploads and Vision analysis
+
+- Uploaded photos are validated strictly by container structure (JPEG/PNG/WebP),
+  bounded at 5 MB (streaming cap) and 8192×8192 / 25 MP max dimensions, and
+  stripped of EXIF, GPS, XMP, IPTC, comment and PNG text chunks before calling
+  OpenAI Vision or writing to disk. Pure-Python container stripping removes
+  standard metadata segments without lossy re-encoding; production should also
+  run malware scanning and object-storage encryption at rest.
+- Vision analysis uses `gpt-6-luna` (replacing deprecated `gpt-4.1-mini`, which
+  OpenAI retires on `2027-01-14`) with a closed-enum JSON schema so arbitrary
+  text in a photo cannot inject instructions into Sarah. Observations are not
+  adjuster inspections, repair estimates, fault determinations or coverage
+  decisions.
+- Each call allows at most 5 photos, enforced via atomic SQLite slot
+  reservations before invoking OpenAI Vision. Safety status is revalidated under
+  the session lock after Vision returns.
+- Duplicate-claim matches (`existing_duplicate_claim`) remain read-only: photos
+  cannot be uploaded after a duplicate match, and any pre-uploaded session
+  photos are not attached to the prior claim.
+- Automatic call wrap-up and silence auto-disconnect are disabled during
+  `safety_escalation` and `human_handoff`.
+
 ## Data
 
 - Identity details are not kept in workflow checkpoints, but the policy number is
   kept with each verification attempt.
-- Accident details are stored unencrypted in both SQLite databases.
+- Accident details and sanitized photo files in `.data/photos/` are stored
+  unencrypted on local disk in this prototype.
 - Keep LangSmith tracing off. It would send workflow state to another service.
-- Tool handling uses one lock per process, which suits a demonstration only.
+- Tool and photo finalization use one lock per process, which suits a
+  demonstration only.

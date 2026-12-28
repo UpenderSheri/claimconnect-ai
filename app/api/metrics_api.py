@@ -123,3 +123,43 @@ def record_events(
         for event in batch.events:
             _apply(metrics, event)
         return metrics.snapshot()
+
+
+def record_vision_usage(
+    session_id: str,
+    *,
+    call_id: str,
+    model: str,
+    status: str,
+    usage: dict | None,
+) -> dict | None:
+    """Record one server-side Vision API call into the session's metrics.
+
+    Best-effort: never interrupts or blocks photo upload if metrics are
+    disabled or unavailable.
+    """
+    if store is None:
+        return None
+
+    key = hashlib.sha256(session_id.encode()).hexdigest()
+
+    with store.lock:
+        metrics = store.get(key)
+        if metrics is None:
+            try:
+                get_session(session_id)
+            except ValueError:
+                return None
+            metrics = store.start(
+                key,
+                lambda: ConversationMetrics(MODEL, load_pricing(MODEL)),
+            )
+
+        metrics.vision_finished(
+            call_id=call_id,
+            model=model,
+            status=status,
+            usage=usage,
+            pricing=load_pricing(model),
+        )
+        return metrics.snapshot()
