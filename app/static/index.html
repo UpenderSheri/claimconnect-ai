@@ -475,8 +475,12 @@ const MAX_PHOTOS = 5;
 const AUTO_END_DELAY_MS = 1200;
 const SILENCE_REPROMPT_MS = 15000;
 const SILENCE_END_MS = 20000;
+const NO_AUTO_END_STAGES = new Set([
+    "safety_escalation",
+    "human_handoff"
+]);
 const WRAP_UP_GOODBYE_RE =
-    /\b(?:have a (?:great|good|wonderful|safe|nice) (?:day|evening|rest of your day)|goodbye|take care|thank you for calling|stay safe)\b/i;
+    /\b(?:have a (?:great|good|wonderful|safe|nice) (?:day|evening|rest of your day)|goodbye|take care|thank you for calling)\b/i;
 
 function isWrapUpGoodbye(text) {
     const cleaned = (text || "").trim();
@@ -493,15 +497,28 @@ function clearGoodbyeTimer(session) {
     session.pendingAutoEndResponseId = null;
 }
 
+function isAutoEndBlocked(session) {
+    return Boolean(
+        !session ||
+        session.autoWrapUpBlocked ||
+        NO_AUTO_END_STAGES.has(session.currentStage)
+    );
+}
+
 function scheduleAutoGoodbye(session) {
-    if (!session || call !== session) return;
+    if (!session || call !== session || isAutoEndBlocked(session)) {
+        clearGoodbyeTimer(session);
+        return;
+    }
     clearSilenceTimer(session);
     session.pendingAutoEndResponseId = null;
     session.goodbyeTimer = setTimeout(() => {
         if (
             call === session &&
+            !isAutoEndBlocked(session) &&
             !session.customerSpeaking &&
-            !session.activeResponseId
+            !session.activeResponseId &&
+            !session.audioPlaying
         ) {
             endCall("Call completed");
         }
@@ -516,16 +533,28 @@ function clearSilenceTimer(session) {
     }
 }
 
-function handleSilenceTimeout(session) {
-    if (call !== session) return;
-    session.silenceTimer = null;
+function canRunSilenceTimer(session) {
+    if (!session || call !== session) return false;
     if (
         session.customerSpeaking ||
         session.activeResponseId ||
+        session.audioPlaying ||
         session.photoUploading ||
+        (session.toolsInFlight || 0) > 0 ||
         session.pendingAutoEndResponseId ||
-        session.readback?.awaitingAnswer()
+        session.goodbyeTimer ||
+        session.readback?.awaitingAnswer() ||
+        isAutoEndBlocked(session)
     ) {
+        return false;
+    }
+    return true;
+}
+
+function handleSilenceTimeout(session) {
+    if (call !== session) return;
+    session.silenceTimer = null;
+    if (!canRunSilenceTimer(session)) {
         return;
     }
     if (!session.dc || session.dc.readyState !== "open") return;
@@ -548,13 +577,7 @@ function handleSilenceTimeout(session) {
 function armSilenceTimer(session) {
     if (!session || call !== session) return;
     clearSilenceTimer(session);
-    if (
-        session.customerSpeaking ||
-        session.activeResponseId ||
-        session.photoUploading ||
-        session.pendingAutoEndResponseId ||
-        session.readback?.awaitingAnswer()
-    ) {
+    if (!canRunSilenceTimer(session)) {
         return;
     }
     const delay =
@@ -580,8 +603,13 @@ function resetPhotoPanel() {
     setPhotoStatus("Unlocks automatically after identity verification.");
 }
 
-function updatePhotoStage(session, stage) {
-    const allowed = Boolean(session && PHOTO_ALLOWED_STAGES.has(stage));
+function updatePhotoStage(session, stage, options = {}) {
+    const duplicate = Boolean(options.duplicate);
+    const allowed = Boolean(
+        session &&
+        !duplicate &&
+        PHOTO_ALLOWED_STAGES.has(stage)
+    );
     if (session) {
         session.photoUploadAllowed = allowed;
     }
@@ -598,6 +626,14 @@ function updatePhotoStage(session, stage) {
         photoButton.disabled = true;
         if (stage === "safety_escalation") {
             setPhotoStatus("Photo upload is paused during safety escalation.", true);
+        } else if (stage === "safety_check") {
+            setPhotoStatus("Photo upload is paused until safety is confirmed.", true);
+        } else if (duplicate) {
+            setPhotoStatus(
+                (session?.photoCount || 0) > 0
+                    ? "Existing claim matched — earlier photos were not attached to the existing claim; a representative can help add them."
+                    : "Existing claim matched — photo upload is only available for a new claim created on this call."
+            );
         } else if (stage === "human_handoff") {
             setPhotoStatus("Photo upload is unavailable for this call.");
         } else if (stage === "claim_status") {
@@ -732,17 +768,33 @@ async function uploadDamagePhoto(file) {
         }
 
         const photo = payload.photo;
+        if (payload.metrics && session.metrics) {
+            session.metrics.snapshot = payload.metrics;
+            showMetrics(session.metrics);
+        }
         session.photoCount = photo.photo_count || ((session.photoCount || 0) + 1);
         photoCount.textContent =
             session.photoCount + " / " + (photo.max_photos || MAX_PHOTOS) + " uploaded";
 
         renderPhotoCard(photo, previewUrl);
-        setPhotoStatus(
-            photo.analysis_status === "not_vehicle"
-                ? "Image did not look like a vehicle — you can upload another photo."
-                : "Photo attached to your claim!"
-        );
-        injectPhotoContext(session, payload.agent_context);
+        if (photo.analysis_status === "not_vehicle") {
+            setPhotoStatus(
+                "Image did not look like a vehicle — you can upload another photo."
+            );
+        } else if (photo.linked_claim_id !== null && photo.linked_claim_id !== undefined) {
+            setPhotoStatus("Photo attached to your claim!");
+        } else {
+            setPhotoStatus(
+                "Photo saved — will attach automatically when your claim is submitted."
+            );
+        }
+        if (
+            session.photoUploadAllowed &&
+            !isAutoEndBlocked(session) &&
+            session.currentStage !== "safety_check"
+        ) {
+            injectPhotoContext(session, payload.agent_context);
+        }
     } catch (error) {
         if (call === session) {
             setPhotoStatus("Upload failed. Please try again.", true);
@@ -753,6 +805,7 @@ async function uploadDamagePhoto(file) {
             photoButton.disabled =
                 !session.photoUploadAllowed ||
                 (session.photoCount || 0) >= MAX_PHOTOS;
+            armSilenceTimer(session);
         }
         photoInput.value = "";
     }
@@ -850,14 +903,16 @@ function showToolResult(session, name, result) {
     const duplicate = result.claim_outcome === "existing_duplicate_claim";
 
     if (result.stage) {
+        session.currentStage = result.stage;
         showWorkflow(duplicate ? "existing claim found" : result.stage);
         showSteps(result.stage);
-        updatePhotoStage(session, result.stage);
-        if (
-            result.stage === "claim_created" ||
-            result.stage === "safety_escalation" ||
-            result.stage === "human_handoff"
-        ) {
+        updatePhotoStage(session, result.stage, { duplicate });
+        if (NO_AUTO_END_STAGES.has(result.stage)) {
+            session.canAutoWrapUp = false;
+            session.autoWrapUpBlocked = true;
+            clearGoodbyeTimer(session);
+            clearSilenceTimer(session);
+        } else if (result.stage === "claim_created" && !session.autoWrapUpBlocked) {
             session.canAutoWrapUp = true;
         }
     }
@@ -869,7 +924,9 @@ function showToolResult(session, name, result) {
     } else if (result.claim) {
         const { claim_number, ...details } = result.claim;
         session.claimRecorded = true;
-        session.canAutoWrapUp = true;
+        if (!session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
         showClaim(
             duplicate
                 ? "Existing claim found. No new claim was created."
@@ -877,13 +934,22 @@ function showToolResult(session, name, result) {
             claim_number,
             details
         );
+        if (!duplicate && (session.photoCount || 0) > 0) {
+            setPhotoStatus(
+                "Uploaded photos are now attached to claim " + claim_number + "."
+            );
+        }
     } else if (name === "get_claim_status" && result.claims?.length === 1) {
         const { claim_number, status_statement, ...details } =
             result.claims[0];
-        session.canAutoWrapUp = true;
+        if (!session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
         showClaim("Existing claim status", claim_number, details);
     } else if (name === "get_claim_status" && result.claims) {
-        session.canAutoWrapUp = true;
+        if (!session.autoWrapUpBlocked) {
+            session.canAutoWrapUp = true;
+        }
         showClaim("Existing claims", null, Object.fromEntries(
             result.claims.map(claim => [
                 claim.claim_number, claim.claim_status
@@ -1214,11 +1280,16 @@ function showMetrics(metrics) {
     const data = metrics?.snapshot;
     const responses = data?.responses;
     const tokens = data?.tokens || {};
+    const vision = data?.vision;
+    const hasVision = Boolean(vision && vision.calls > 0);
     const calls = data?.function_calls;
     const cost = data?.cost;
     const duration = metrics ? durationText(metrics.seconds()) : "—";
     const amount = cost?.status === "estimated"
         ? "$" + Number(cost.amount).toFixed(4)
+        : null;
+    const visionAmount = vision?.cost?.status === "estimated"
+        ? "$" + Number(vision.cost.amount).toFixed(4)
         : null;
 
     const extra = (count, label) => count ? count + " " + label : null;
@@ -1227,7 +1298,25 @@ function showMetrics(metrics) {
         ? Math.round(100 * tokens.cached / tokens.input) + "% of input"
         : null;
 
-    const tiles = [
+    const tiles = [];
+    if (hasVision) {
+        tiles.push([
+            "Vision photo analysis",
+            countText(vision.calls) + (vision.calls === 1 ? " photo" : " photos"),
+            join([
+                vision.tokens?.total !== null && vision.tokens?.total !== undefined
+                    ? countText(vision.tokens.total) + " tokens"
+                    : null,
+                visionAmount
+                    ? "est. " + visionAmount
+                    : vision.cost?.status === "unavailable"
+                        ? "cost unavailable"
+                        : null,
+                vision.model
+            ])
+        ]);
+    }
+    tiles.push(
         ["LLM responses", countText(responses?.completed), responses && join([
             "completed",
             extra(responses.interrupted, "interrupted"),
@@ -1242,17 +1331,30 @@ function showMetrics(metrics) {
         ["Call duration", duration, "minutes:seconds"],
         ["New claim created",
             data ? (data.claim_created ? "Yes" : "No") : "—", ""],
-        ["Input tokens", countText(tokens.input),
-            splitText(tokens.input_text, tokens.input_audio)],
+        ["Input tokens", countText(tokens.input), join([
+            splitText(tokens.input_text, tokens.input_audio),
+            hasVision && vision.tokens?.input !== null && vision.tokens?.input !== undefined
+                ? countText(vision.tokens.input) + " vision"
+                : null
+        ])],
         ["Cached input tokens", countText(tokens.cached), join([
             splitText(tokens.cached_text, tokens.cached_audio), cachedShare
         ])],
-        ["Output tokens", countText(tokens.output),
-            splitText(tokens.output_text, tokens.output_audio)],
-        ["Total tokens", countText(tokens.total), "input + output"],
+        ["Output tokens", countText(tokens.output), join([
+            splitText(tokens.output_text, tokens.output_audio),
+            hasVision && vision.tokens?.output !== null && vision.tokens?.output !== undefined
+                ? countText(vision.tokens.output) + " vision"
+                : null
+        ])],
+        ["Total tokens", countText(tokens.total),
+            hasVision && vision.tokens?.total !== null && vision.tokens?.total !== undefined
+                ? "input + output (incl. " + countText(vision.tokens.total) + " vision)"
+                : "input + output"],
         ["Estimated OpenAI cost", amount || "Not available",
-            amount ? "estimate, not a bill" : cost?.reason || ""]
-    ];
+            amount
+                ? (hasVision ? "estimate incl. Vision, not a bill" : "estimate, not a bill")
+                : cost?.reason || ""]
+    );
 
     const list = document.getElementById("metrics");
     list.textContent = "";
@@ -1273,6 +1375,7 @@ function showMetrics(metrics) {
     document.getElementById("metricHeadline").textContent = data
         ? join([
             countText(responses.completed) + " responses",
+            hasVision ? countText(vision.calls) + " vision" : null,
             countText(calls.total) + " function calls",
             countText(tokens.total) + " tokens",
             duration,
@@ -1289,8 +1392,15 @@ function showMetrics(metrics) {
               responses.incomplete_usage + " response(s), so token totals " +
               "may be low."
             : null,
-        "Token counts come from OpenAI events reported by this browser. " +
-            "Cached tokens are included in input tokens.",
+        vision?.incomplete_usage
+            ? "OpenAI reported incomplete usage for " +
+              vision.incomplete_usage + " Vision call(s), so token totals " +
+              "may be low."
+            : null,
+        hasVision
+            ? "Realtime token counts come from OpenAI events reported by this browser; Vision token counts are recorded on the server. Cached tokens are included in input tokens."
+            : "Token counts come from OpenAI events reported by this browser. " +
+              "Cached tokens are included in input tokens.",
         "Cost is an estimate at OpenAI list prices" +
             (amount ? " checked " + cost.prices_verified_on : "") +
             ", not an OpenAI bill."
@@ -1380,34 +1490,42 @@ async function processWorkflowTools(session, event) {
                 if (session.readback.awaitingAnswer()) waitForCustomer = true;
             } else {
                 session.metrics?.toolStarted(item.call_id);
+                session.toolsInFlight = (session.toolsInFlight || 0) + 1;
+                clearSilenceTimer(session);
                 calledServer = true;
 
-                const response = await fetch("/workflow/tool", {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "X-Workflow-Session": session.workflowId
-                    },
-                    body: JSON.stringify({
-                        tool_name: item.name,
-                        arguments: toolArguments
-                    }),
-                    signal: session.abort.signal
-                });
+                try {
+                    const response = await fetch("/workflow/tool", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "X-Workflow-Session": session.workflowId
+                        },
+                        body: JSON.stringify({
+                            tool_name: item.name,
+                            arguments: toolArguments
+                        }),
+                        signal: session.abort.signal
+                    });
 
-                if (response.status === 400) {
-                    // The server's message says what to correct.
-                    const detail = (await response.json()).detail;
-                    result = {
-                        success: false,
-                        error: typeof detail === "string"
-                            ? detail
-                            : "Invalid request."
-                    };
-                } else if (!response.ok) {
-                    throw new Error("Workflow API failed");
-                } else {
-                    result = await response.json();
+                    if (response.status === 400) {
+                        // The server's message says what to correct.
+                        const detail = (await response.json()).detail;
+                        result = {
+                            success: false,
+                            error: typeof detail === "string"
+                                ? detail
+                                : "Invalid request."
+                        };
+                    } else if (!response.ok) {
+                        throw new Error("Workflow API failed");
+                    } else {
+                        result = await response.json();
+                    }
+                } finally {
+                    session.toolsInFlight = Math.max(
+                        0, (session.toolsInFlight || 1) - 1
+                    );
                 }
 
                 session.metrics?.toolFinished(item.call_id, result);
@@ -1502,6 +1620,7 @@ function handleEvent(session, event) {
             session.customerSpeaking = false;
             customerStatus.textContent = "Microphone active";
             customerAvatar.classList.remove("active");
+            armSilenceTimer(session);
             break;
 
         case "response.created":
@@ -1515,6 +1634,7 @@ function handleEvent(session, event) {
             break;
 
         case "output_audio_buffer.started":
+            session.audioPlaying = true;
             clearSilenceTimer(session);
             session.readback.audioStarted(event.response_id);
             agentStatus.textContent = "Speaking";
@@ -1523,6 +1643,7 @@ function handleEvent(session, event) {
 
         case "output_audio_buffer.stopped":
         case "output_audio_buffer.cleared":
+            session.audioPlaying = false;
             if (event.type === "output_audio_buffer.stopped") {
                 session.lastStoppedAudioId = event.response_id;
                 session.readback.audioFinished(event.response_id);
@@ -1537,10 +1658,11 @@ function handleEvent(session, event) {
             if (
                 event.type === "output_audio_buffer.stopped" &&
                 session.pendingAutoEndResponseId &&
-                session.pendingAutoEndResponseId === event.response_id
+                session.pendingAutoEndResponseId === event.response_id &&
+                !isAutoEndBlocked(session)
             ) {
                 scheduleAutoGoodbye(session);
-            } else if (event.type === "output_audio_buffer.stopped") {
+            } else {
                 armSilenceTimer(session);
             }
             break;
@@ -1560,6 +1682,7 @@ function handleEvent(session, event) {
                 session.activeResponseId = null;
             }
 
+            let hasToolCalls = false;
             if (event.response?.status === "completed") {
                 const said = spokenText(event.response);
                 session.readback.responseCompleted(
@@ -1567,12 +1690,13 @@ function handleEvent(session, event) {
                     said,
                     event.response.usage?.output_token_details?.audio_tokens
                 );
-                const hasToolCalls = (event.response.output || []).some(
+                hasToolCalls = (event.response.output || []).some(
                     item => item.type === "function_call"
                 );
                 if (
                     !hasToolCalls &&
                     session.canAutoWrapUp &&
+                    !isAutoEndBlocked(session) &&
                     isWrapUpGoodbye(said)
                 ) {
                     if (session.lastStoppedAudioId === event.response.id) {
@@ -1594,10 +1718,14 @@ function handleEvent(session, event) {
                 !session.customerSpeaking &&
                 !session.activeResponseId &&
                 !session.readback?.awaitingAnswer() &&
+                !isAutoEndBlocked(session) &&
+                session.currentStage !== "safety_check" &&
                 session.dc?.readyState === "open"
             ) {
                 session.pendingPhotoResponse = false;
                 session.dc.send(JSON.stringify({ type: "response.create" }));
+            } else if (!hasToolCalls && !session.audioPlaying) {
+                armSilenceTimer(session);
             }
 
             break;
@@ -1650,7 +1778,11 @@ async function startCall() {
         transcripts: new Map(),
         processedCalls: new Set(),
         customerSpeaking: false,
+        audioPlaying: false,
+        toolsInFlight: 0,
         activeResponseId: null,
+        currentStage: "understand_intent",
+        autoWrapUpBlocked: false,
         readback: createReadback(),
         claimRecorded: false,
         confirmationToken: null,

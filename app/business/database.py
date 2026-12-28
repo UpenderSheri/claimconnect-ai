@@ -134,6 +134,15 @@ CREATE TABLE IF NOT EXISTS claim_photos (
 
 CREATE INDEX IF NOT EXISTS photos_by_session
     ON claim_photos (session_key, created_at);
+
+CREATE TABLE IF NOT EXISTS photo_upload_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    session_key    TEXT NOT NULL,
+    created_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS photo_reservations_by_session
+    ON photo_upload_reservations (session_key, created_at);
 """
 
 

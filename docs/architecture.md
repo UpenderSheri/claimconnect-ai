@@ -19,8 +19,13 @@ flowchart TD
     G --> T[Validated Python tool registry and business functions]
     G <--> S[(SQLite workflow state)]
     T <--> B[(SQLite business database)]
-    W -->|Response usage and function events| M[Server metrics service]
-    M -->|Counters and estimated cost| W
+    W -->|Optional damage photos| P[Photo API: container validation, EXIF stripping & slot cap]
+    P -->|Sanitized image| V[OpenAI Vision - gpt-6-luna]
+    V -->|Structured enum observations + usage| P
+    P <--> B
+    P -->|Vision token usage| M[Server metrics service]
+    W -->|Response usage and function events| M
+    M -->|Combined counters and estimated cost| W
 ```
 
 ### Technology and responsibility
@@ -28,12 +33,13 @@ flowchart TD
 | Component | Technology / responsibility |
 | --- | --- |
 | Frontend | HTML, CSS, JavaScript; browser voice, claim progress and analytics |
-| AI | OpenAI GPT Realtime (configured model gpt-realtime-2.1); native speech-to-speech, intent, conversational responses and tool selection |
+| AI | OpenAI GPT Realtime (configured model `gpt-realtime-2.1`) for native speech-to-speech, intent, conversational responses and tool selection; OpenAI Vision (configured model `gpt-6-luna`, migrated from deprecated `gpt-4.1-mini`) for observable-only damage photo classification |
+| Photo evidence | `app/api/photo_api.py`, `app/business/photo_service.py`, `app/business/vision_service.py`; streaming 5 MB size cap, strict JPEG/PNG/WebP container & dimension validation, EXIF/GPS/XMP/comment/PNG text metadata stripping, atomic pre-Vision slot reservation (5/call), closed-enum prompt-injection defense, and post-Vision safety revalidation |
 | Backend | FastAPI / Python / Uvicorn; session setup, API validation and deterministic business rules |
 | Workflow | LangGraph and persisted session state; intent, safety and claim stages |
 | Function tools | Python functions behind a validated registry; no MCP required |
 | Persistence | SQLite workflow state and separate SQLite synthetic business data |
-| Metrics | Python metrics service; browser-reported usage, token cache, function counts, duration and estimated cost |
+| Metrics | Python metrics service; browser-reported Realtime usage plus server-recorded Vision token usage, token cache, function counts, duration and combined estimated cost |
 | Development | GitHub Codespaces, GitHub, virtual environment, Pytest |
 | Knowledge | No RAG in the current MVP |
 
@@ -43,9 +49,9 @@ flowchart TD
 2. Handle safety issues; an unsafe workflow cannot silently resume.
 3. Verify identity using policy number, DOB and ZIP; enforce authorization and attempt limits.
 4. Validate policy at accident date and select authorized vehicle; flag coverage-review cases without making a coverage decision.
-5. Collect accident details and create a server-generated summary.
+5. Collect accident details (plus optional verified damage photos) and create a server-generated summary. Photos are validated, stripped of EXIF/XMP/text metadata, slot-reserved atomically before Vision inspection, and passed to Sarah only as closed-enum structured observations (never unrestricted text).
 6. Read the summary back and obtain explicit confirmation. Use a summary-bound, expiring, single-use token.
-7. Run duplicate detection and create the claim transactionally; return claim number and status. The status lookup is read-only and must not imply that a new claim was created.
+7. Run duplicate detection and create the claim transactionally, linking pending session photos atomically for newly created claims. Duplicate matches and status lookups remain read-only and do not attach photos to existing claims. Safety emergencies and human handoffs never auto-disconnect the call.
 
 ### LLM and token usage
 
@@ -148,8 +154,8 @@ The existing browser demo is at /voice on port 8000. Keep the forwarded developm
 | app/static/index.html | Browser voice UI and event handling |
 | app/workflows/ | LangGraph workflow, session service |
 | app/tools/ | Tool registry and function implementation |
-| app/business/ | Business database and rules |
-| app/metrics/ and app/api/ | Usage collection and APIs |
+| app/business/ | Business database, claim rules, photo storage and Vision inspection |
+| app/metrics/ and app/api/ | Usage collection, workflow API, photo upload API and metrics API |
 | tests/ | Automated regression, workflow and metrics tests |
 
 ## 5. Verification and constraints

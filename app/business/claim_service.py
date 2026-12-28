@@ -66,6 +66,7 @@ class Submission:
     # or a confirmation failure code
     outcome: str
     claim: dict | None = None
+    unattached_photos: int = 0
 
 
 def normalize_location(location: str) -> str:
@@ -227,8 +228,24 @@ def create_claim(request: ClaimRequest, token: str) -> Submission:
         match, other = _strongest_match(connection, request)
 
         if match == "same":
+            unattached = connection.execute(
+                "SELECT COUNT(*) AS total FROM claim_photos"
+                " WHERE session_key = ? AND claim_id IS NULL",
+                (session_key(request.session_id),),
+            ).fetchone()["total"]
+            if unattached:
+                audit(
+                    connection,
+                    request.session_id,
+                    "photo_upload",
+                    "unattached_duplicate",
+                )
             audit(connection, request.session_id, "submit", "same_accident")
-            return Submission("same_accident", _claim_view(other))
+            return Submission(
+                "same_accident",
+                _claim_view(other),
+                unattached_photos=int(unattached),
+            )
 
         if not in_force:
             status = "coverage_review"
